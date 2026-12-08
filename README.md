@@ -108,14 +108,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_submission
 All results below were **directly observed** on the current remediated codebase (`uv run` native Windows environment, Docker Desktop / PostgreSQL 16 offline):
 
 - **Static & Complexity Gates:**
-  - `uv run ruff format --check .` — **Passed** (`67 files already formatted`)
+  - `uv run ruff format --check .` — **Passed** (`68 files already formatted`)
   - `uv run ruff check .` — **Passed** (`All checks passed!`)
   - `uv run mypy src tests harness` — **Passed** (`Success: no issues found in 51 source files`)
-  - `uv run lizard -C 10 -L 60 -a 5 src/` — **Passed** (`32` files analyzed, `5,064` NLOC, `215` functions, `0` warnings; `CCN <= 10`, `<= 60` lines, `<= 5` parameters)
+  - `uv run lizard -C 10 -L 60 -a 5 src/` — **Passed** (`32` files analyzed, `5,075` NLOC, `216` functions, `0` warnings; `CCN <= 10`, `<= 60` lines, `<= 5` parameters)
   - `uv run pip-audit` — **Passed** (`No known vulnerabilities found`)
   - `docker compose config -q` — **Passed** (`exit 0`)
 - **Local Automated Test Suite (`uv run pytest`):**
-  - **64 passed, 4 skipped**, **`95.64%` line coverage** on `src/pos_ledger` (exceeding the `80%` threshold).
+  - **66 passed, 4 skipped**, **`95.65%` line coverage** on `src/pos_ledger` (exceeding the `80%` threshold).
   - Executed suites: `tests/unit/` (gift cards, totals/return/void state machine, loyalty PN-counter & online mode, v2 snapshots & 7-projection hashing, API routes/auth/pagination, PostgreSQL adapter boundary, scheduler/timezone helpers, and **differential PG-vs-memory parity across all 11 read models**) + `tests/chaos/test_chaos_local.py` (9 local black-box fault-injection scenarios covering payload conflicts, online retries, offline cap/bound enforcement, loyalty permutations, over-returns/voids, day-close races, mid-tx connection kill rollback, retry after dropped commit response, and concurrent rebuild-during-ingest).
 - **Live PostgreSQL 16 / Docker Compose Suites (`4` tests skipped locally without Docker):**
   - `tests/integration/test_postgres_concurrency.py` (`1` test), `tests/e2e/test_worked_examples_e2e.py` (`1` test), `tests/chaos/test_chaos_live.py` (`2` tests including `docker kill -s KILL pos-ledger-api-1`), plus `harness.run_all` and `harness.benchmark_10m` require `POS_LEDGER_RUN_LIVE_TESTS=1` and a running Docker / PostgreSQL 16 stack and have not been run against the post-remediation code in this offline-Docker environment. See [harness/README.md](./harness/README.md) for exact live invocation and `--output-json` evidence generation under `harness/results/`.
