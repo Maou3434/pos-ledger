@@ -7,6 +7,11 @@ CREATE TABLE IF NOT EXISTS events (
     occurred_at TIMESTAMPTZ NOT NULL,
     business_day DATE NOT NULL,
     payload JSONB NOT NULL,
+    payload_hash TEXT NOT NULL,
+    schema_version INT NOT NULL DEFAULT 1 CHECK (schema_version >= 1),
+    batch_id UUID,
+    terminal_seq BIGINT CHECK (terminal_seq IS NULL OR terminal_seq >= 0),
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -23,7 +28,8 @@ CREATE TABLE IF NOT EXISTS store_daily_totals (
     net_total_minor BIGINT NOT NULL DEFAULT 0,
     is_closed BOOLEAN NOT NULL DEFAULT FALSE,
     closed_at_seq BIGINT,
-    PRIMARY KEY (store_id, business_day)
+    PRIMARY KEY (store_id, business_day),
+    CHECK (gross_sales_minor >= 0 AND returns_minor >= 0 AND voids_minor >= 0)
 );
 
 CREATE TABLE IF NOT EXISTS day_adjustments (
@@ -32,7 +38,8 @@ CREATE TABLE IF NOT EXISTS day_adjustments (
     effective_business_day DATE NOT NULL,
     original_business_day DATE NOT NULL,
     source_event_id UUID NOT NULL UNIQUE,
-    delta_minor BIGINT NOT NULL
+    delta_minor BIGINT NOT NULL,
+    CHECK (delta_minor <> 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_day_adjustments_store_eff
@@ -45,7 +52,12 @@ CREATE TABLE IF NOT EXISTS sales_index (
     amount_minor BIGINT,
     is_seen BOOLEAN NOT NULL DEFAULT FALSE,
     is_voided BOOLEAN NOT NULL DEFAULT FALSE,
-    returned_minor BIGINT NOT NULL DEFAULT 0
+    returned_minor BIGINT NOT NULL DEFAULT 0,
+    CHECK (
+        (amount_minor IS NULL OR amount_minor > 0)
+        AND returned_minor >= 0
+        AND (amount_minor IS NULL OR returned_minor <= amount_minor)
+    )
 );
 
 CREATE TABLE IF NOT EXISTS parked_returns (
@@ -54,7 +66,8 @@ CREATE TABLE IF NOT EXISTS parked_returns (
     store_id TEXT NOT NULL,
     business_day DATE NOT NULL,
     amount_minor BIGINT NOT NULL,
-    resolved BOOLEAN NOT NULL DEFAULT FALSE
+    resolved BOOLEAN NOT NULL DEFAULT FALSE,
+    CHECK (amount_minor > 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_parked_returns_unresolved
@@ -68,7 +81,15 @@ CREATE TABLE IF NOT EXISTS gift_cards (
     max_offline_overspend_minor BIGINT NOT NULL,
     per_store_offline_cap_minor BIGINT NOT NULL,
     flagged_overspend BOOLEAN NOT NULL DEFAULT FALSE,
-    overspend_minor BIGINT NOT NULL DEFAULT 0
+    overspend_minor BIGINT NOT NULL DEFAULT 0,
+    fallback_epoch INT NOT NULL DEFAULT 0,
+    CHECK (
+        leased_total_minor >= 0
+        AND max_offline_overspend_minor >= 0
+        AND per_store_offline_cap_minor >= 0
+        AND overspend_minor >= 0
+        AND fallback_epoch >= 0
+    )
 );
 
 CREATE TABLE IF NOT EXISTS gift_card_leases (
@@ -76,7 +97,24 @@ CREATE TABLE IF NOT EXISTS gift_card_leases (
     store_id TEXT NOT NULL,
     leased_minor BIGINT NOT NULL,
     spent_minor BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (card_id, store_id)
+    lease_id UUID NOT NULL,
+    lease_epoch INT NOT NULL DEFAULT 1,
+    PRIMARY KEY (card_id, store_id),
+    CHECK (
+        leased_minor > 0
+        AND spent_minor >= 0
+        AND spent_minor <= leased_minor
+        AND lease_epoch >= 1
+    )
+);
+
+CREATE TABLE IF NOT EXISTS gift_card_offline_usage (
+    card_id TEXT NOT NULL,
+    store_id TEXT NOT NULL,
+    fallback_epoch INT NOT NULL,
+    spent_minor BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (card_id, store_id, fallback_epoch),
+    CHECK (fallback_epoch >= 0 AND spent_minor >= 0)
 );
 
 CREATE TABLE IF NOT EXISTS gift_card_overspends (
@@ -85,7 +123,8 @@ CREATE TABLE IF NOT EXISTS gift_card_overspends (
     store_id TEXT NOT NULL,
     event_id UUID NOT NULL UNIQUE,
     overspend_minor BIGINT NOT NULL,
-    detected_at TIMESTAMPTZ NOT NULL
+    detected_at TIMESTAMPTZ NOT NULL,
+    CHECK (overspend_minor > 0)
 );
 
 CREATE TABLE IF NOT EXISTS loyalty_accounts (
@@ -94,7 +133,12 @@ CREATE TABLE IF NOT EXISTS loyalty_accounts (
     burned_total BIGINT NOT NULL DEFAULT 0,
     balance BIGINT NOT NULL DEFAULT 0,
     burn_frozen BOOLEAN NOT NULL DEFAULT FALSE,
-    fraud_flagged BOOLEAN NOT NULL DEFAULT FALSE
+    fraud_flagged BOOLEAN NOT NULL DEFAULT FALSE,
+    CHECK (
+        earned_total >= 0
+        AND burned_total >= 0
+        AND balance = earned_total - burned_total
+    )
 );
 
 CREATE TABLE IF NOT EXISTS loyalty_negative_events (
@@ -104,7 +148,30 @@ CREATE TABLE IF NOT EXISTS loyalty_negative_events (
     event_id UUID NOT NULL UNIQUE,
     resulting_balance BIGINT NOT NULL,
     fraud_flagged BOOLEAN NOT NULL,
-    occurred_at TIMESTAMPTZ NOT NULL
+    occurred_at TIMESTAMPTZ NOT NULL,
+    CHECK (resulting_balance < 0)
+);
+
+CREATE TABLE IF NOT EXISTS quarantined_events (
+    quarantine_id UUID PRIMARY KEY,
+    event_id UUID NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    store_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+    detected_at TIMESTAMPTZ NOT NULL,
+    resolved BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE INDEX IF NOT EXISTS idx_quarantined_events_store_resolved
+    ON quarantined_events (store_id, resolved, detected_at);
+
+CREATE TABLE IF NOT EXISTS scheduler_checkpoints (
+    job_name TEXT PRIMARY KEY,
+    last_closed_day DATE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS projection_snapshots (
