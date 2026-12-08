@@ -1,0 +1,185 @@
+"""PostgreSQL implementation of LedgerRepository."""
+
+from datetime import UTC, date, datetime
+from uuid import uuid4
+
+from psycopg_pool import AsyncConnectionPool
+
+from pos_ledger.config import LedgerConfig
+from pos_ledger.domain.models import (
+    DayAdjustment,
+    EventType,
+    GiftCardOverspend,
+    GiftCardState,
+    LedgerEvent,
+    LoyaltyAccount,
+    LoyaltyNegativeEvent,
+    ParkedReturn,
+    StoreDayTotal,
+)
+from pos_ledger.domain.projector import deterministic_day_close_event_id
+from pos_ledger.domain.totals import business_day_for_timestamp
+from pos_ledger.repo.pg_ingest import ingest_batch_pg
+from pos_ledger.repo.pg_queries import (
+    fetch_adjustments,
+    fetch_gift_card,
+    fetch_loyalty_account,
+    fetch_offline_policy,
+    fetch_overspends,
+    fetch_parked_returns,
+    fetch_totals,
+)
+from pos_ledger.repo.pg_rebuild import create_snapshot_pg, rebuild_read_models_pg
+from pos_ledger.repo.protocol import (
+    BatchIngestResult,
+    OfflinePolicyView,
+    OnlineRedeemRequest,
+    RebuildResult,
+    SnapshotResult,
+)
+
+
+class PostgresLedgerRepository:
+    """ACID PostgreSQL 16 repository implementing LedgerRepository."""
+
+    def __init__(self, pool: AsyncConnectionPool, config: LedgerConfig | None = None) -> None:
+        self._pool = pool
+        self._config = config or LedgerConfig()
+
+    async def health_check(self) -> bool:
+        """Verify PostgreSQL connectivity with SELECT 1."""
+        async with self._pool.connection() as conn:
+            cur = await conn.execute("SELECT 1")
+            row = await cur.fetchone()
+            return row is not None and row[0] == 1
+
+    async def ingest_batch(self, events: list[LedgerEvent]) -> BatchIngestResult:
+        """Ingest a batch of events inside one ACID transaction."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await ingest_batch_pg(conn, events, self._config)
+
+    async def close_day(self, store_id: str, business_day: date) -> bool:
+        """Idempotently append and apply a day_closed event."""
+        ev = LedgerEvent(
+            event_id=deterministic_day_close_event_id(store_id, business_day),
+            event_type=EventType.DAY_CLOSED,
+            store_id=store_id,
+            terminal_id="SCHEDULER",
+            occurred_at=datetime.now(UTC),
+            business_day=business_day,
+            payload={},
+        )
+        res = await self.ingest_batch([ev])
+        return res.accepted > 0
+
+    async def list_totals(self, store_id: str | None = None) -> tuple[list[StoreDayTotal], str]:
+        """Return store-day totals and canonical SHA-256."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await fetch_totals(conn, store_id)
+
+    async def list_adjustments(self, store_id: str) -> list[DayAdjustment]:
+        """Return post-close adjustments for a store."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await fetch_adjustments(conn, store_id)
+
+    async def list_parked_returns(self, store_id: str) -> list[ParkedReturn]:
+        """Return unresolved parked returns for a store."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await fetch_parked_returns(conn, store_id)
+
+    async def issue_gift_card(
+        self,
+        card_id: str,
+        balance_minor: int,
+        max_offline_overspend_minor: int | None = None,
+        per_store_offline_cap_minor: int | None = None,
+    ) -> GiftCardState:
+        """Issue or top up a gift card via an append-only event."""
+        now = datetime.now(UTC)
+        payload = {
+            "card_id": card_id,
+            "balance_minor": balance_minor,
+            "max_offline_overspend_minor": (
+                max_offline_overspend_minor
+                if max_offline_overspend_minor is not None
+                else self._config.gift_card_max_offline_overspend_minor
+            ),
+            "per_store_offline_cap_minor": (
+                per_store_offline_cap_minor
+                if per_store_offline_cap_minor is not None
+                else self._config.gift_card_per_store_offline_cap_minor
+            ),
+        }
+        ev = LedgerEvent(
+            event_id=uuid4(),
+            event_type=EventType.GIFTCARD_ISSUED,
+            store_id="HQ",
+            terminal_id="ADMIN",
+            occurred_at=now,
+            business_day=business_day_for_timestamp(now, self._config.day_close_hour_local),
+            payload=payload,
+        )
+        await self.ingest_batch([ev])
+        return await self.get_gift_card(card_id)
+
+    async def grant_lease(self, card_id: str, store_id: str, leased_minor: int) -> GiftCardState:
+        """Grant a store escrow lease against available card funds."""
+        now = datetime.now(UTC)
+        ev = LedgerEvent(
+            event_id=uuid4(),
+            event_type=EventType.GIFTCARD_LEASE_GRANTED,
+            store_id=store_id,
+            terminal_id="ADMIN",
+            occurred_at=now,
+            business_day=business_day_for_timestamp(now, self._config.day_close_hour_local),
+            payload={"card_id": card_id, "leased_minor": leased_minor},
+        )
+        await self.ingest_batch([ev])
+        return await self.get_gift_card(card_id)
+
+    async def get_gift_card(self, card_id: str) -> GiftCardState:
+        """Fetch gift card state."""
+        async with self._pool.connection() as conn:
+            return await fetch_gift_card(conn, card_id)
+
+    async def get_offline_policy(self, card_id: str, store_id: str) -> OfflinePolicyView:
+        """Fetch computed offline allowance for a (card_id, store_id) pair."""
+        async with self._pool.connection() as conn:
+            return await fetch_offline_policy(conn, card_id, store_id, self._config)
+
+    async def redeem_online(self, req: OnlineRedeemRequest) -> GiftCardState:
+        """Execute an exact online gift-card debit under SELECT ... FOR UPDATE."""
+        now = datetime.now(UTC)
+        ev = LedgerEvent(
+            event_id=req.event_id,
+            event_type=EventType.GIFTCARD_REDEEM,
+            store_id=req.store_id,
+            terminal_id=req.terminal_id,
+            occurred_at=now,
+            business_day=business_day_for_timestamp(now, self._config.day_close_hour_local),
+            payload={"card_id": req.card_id, "amount_minor": req.amount_minor, "mode": "online"},
+        )
+        await self.ingest_batch([ev])
+        return await self.get_gift_card(req.card_id)
+
+    async def list_overspends(self) -> list[GiftCardOverspend]:
+        """List all detected offline gift-card overspends."""
+        async with self._pool.connection() as conn:
+            return await fetch_overspends(conn)
+
+    async def get_loyalty_account(
+        self, account_id: str
+    ) -> tuple[LoyaltyAccount, list[LoyaltyNegativeEvent]]:
+        """Fetch loyalty PN-counter balance and negative-balance history."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await fetch_loyalty_account(conn, account_id)
+
+    async def create_snapshot(self) -> SnapshotResult:
+        """Create a verified projection snapshot checkpoint."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await create_snapshot_pg(conn)
+
+    async def rebuild(self, use_snapshots: bool = True) -> RebuildResult:
+        """Drop and rebuild read models from snapshot + tail events."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await rebuild_read_models_pg(conn, self._config, use_snapshots=use_snapshots)
