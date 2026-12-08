@@ -1,5 +1,6 @@
 """End-to-end Definition-of-Done and Level-3 invariant verification suite."""
 
+import os
 import random
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,6 +16,62 @@ from harness.load_runner import (
     run_online_gift_card_race,
 )
 from harness.mock_terminals import simulate_40_offline_gift_cards
+
+
+def _admin_headers(admin_token: str | None = None) -> dict[str, str]:
+    """Return X-Admin-Token header when an admin token is configured."""
+    token = admin_token if admin_token is not None else os.getenv("ADMIN_API_TOKEN", "")
+    return {"X-Admin-Token": token} if token else {}
+
+
+async def _fetch_all_totals(
+    client: httpx.AsyncClient,
+    store_id: str | None = None,
+    page_size: int = 200,
+) -> tuple[list[dict[str, Any]], str]:
+    """Paginate /totals or /stores/{id}/totals until all rows are collected."""
+    path = "/totals" if store_id is None else f"/stores/{store_id}/totals"
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    sha = ""
+    while True:
+        resp = await client.get(
+            path,
+            params={"limit": page_size, "offset": offset},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        sha = str(payload["totals_sha256"])
+        page = list(payload.get("totals", []))
+        rows.extend(page)
+        if len(page) < page_size:
+            return rows, sha
+        offset += page_size
+
+
+async def _fetch_all_paginated(
+    client: httpx.AsyncClient,
+    path: str,
+    headers: dict[str, str] | None = None,
+    page_size: int = 200,
+) -> list[dict[str, Any]]:
+    """Paginate any list endpoint supporting limit/offset query parameters."""
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        resp = await client.get(
+            path,
+            params={"limit": page_size, "offset": offset},
+            headers=headers or {},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        page = list(resp.json())
+        rows.extend(page)
+        if len(page) < page_size:
+            return rows
+        offset += page_size
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,11 +96,15 @@ class HarnessSummary:
     sha_after_snapshot: str
     full_rebuild_ms: float
     snapshot_rebuild_ms: float
+    quarantined_events_seen: int = 0
+    aggregate_sha_full: str = ""
+    aggregate_sha_snapshot: str = ""
 
 
 async def _verify_day_close_and_totals(
     client: httpx.AsyncClient,
     workload: GeneratedWorkload,
+    headers: dict[str, str],
 ) -> tuple[int, int, int, str]:
     """Close target days, capture snapshot, upload post-close events, verify oracle parity."""
     for store_id, bday in workload.closed_store_days:
@@ -54,14 +115,13 @@ async def _verify_day_close_and_totals(
         )
         close_resp.raise_for_status()
 
-    snap_resp = await client.post("/admin/snapshot", timeout=30.0)
+    snap_resp = await client.post("/admin/snapshot", headers=headers, timeout=30.0)
     snap_resp.raise_for_status()
 
-    before_totals_resp = await client.get("/totals", timeout=30.0)
-    before_totals_resp.raise_for_status()
+    before_rows, _ = await _fetch_all_totals(client)
     closed_snapshot = {
         (r["store_id"], r["business_day"]): int(r["net_total_minor"])
-        for r in before_totals_resp.json()["totals"]
+        for r in before_rows
         if (r["store_id"], r["business_day"])
         in {(s, d.isoformat()) for s, d in workload.closed_store_days}
     }
@@ -70,13 +130,8 @@ async def _verify_day_close_and_totals(
         resp = await client.post("/events/batch", json={"events": late_batch}, timeout=30.0)
         resp.raise_for_status()
 
-    after_totals_resp = await client.get("/totals", timeout=30.0)
-    after_totals_resp.raise_for_status()
-    after_payload = after_totals_resp.json()
-    actual_map = {
-        (r["store_id"], r["business_day"]): int(r["net_total_minor"])
-        for r in after_payload["totals"]
-    }
+    after_rows, after_sha = await _fetch_all_totals(client)
+    actual_map = {(r["store_id"], r["business_day"]): int(r["net_total_minor"]) for r in after_rows}
 
     closed_mutations = sum(
         1 for key, old_val in closed_snapshot.items() if actual_map.get(key) != old_val
@@ -88,16 +143,14 @@ async def _verify_day_close_and_totals(
 
     missing_adj = 0
     for store_id, _eff, orig, delta in workload.oracle_adjustments:
-        adj_resp = await client.get(f"/stores/{store_id}/adjustments", timeout=15.0)
-        adj_resp.raise_for_status()
+        adj_rows = await _fetch_all_paginated(client, f"/stores/{store_id}/adjustments")
         found = any(
-            a["original_business_day"] == orig and int(a["delta_minor"]) == delta
-            for a in adj_resp.json()
+            a["original_business_day"] == orig and int(a["delta_minor"]) == delta for a in adj_rows
         )
         if not found:
             missing_adj += 1
 
-    return mismatches, closed_mutations, missing_adj, str(after_payload["totals_sha256"])
+    return mismatches, closed_mutations, missing_adj, after_sha
 
 
 async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, int, int]:
@@ -131,9 +184,8 @@ async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, in
         )
         resp.raise_for_status()
 
-    overspends_resp = await client.get("/gift-cards/overspends", timeout=15.0)
-    overspends_resp.raise_for_status()
-    logged_cards = {o["card_id"] for o in overspends_resp.json()}
+    overspends = await _fetch_all_paginated(client, "/gift-cards/overspends")
+    logged_cards = {o["card_id"] for o in overspends}
 
     max_over = 0
     unflagged = 0
@@ -198,34 +250,44 @@ async def _verify_loyalty_convergence(client: httpx.AsyncClient) -> tuple[int, b
     return balances[0], all(frozen_flags), all(fraud_flags)
 
 
-async def run_full_invariant_suite(base_url: str, target_events: int = 100_000) -> HarnessSummary:
+async def run_full_invariant_suite(
+    base_url: str,
+    target_events: int = 100_000,
+    admin_token: str | None = None,
+) -> HarnessSummary:
     """Execute the full live harness verification suite and assert every DoD invariant."""
     workload = generate_100k_workload(target_events=target_events)
+    headers = _admin_headers(admin_token)
     async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
         load_metrics = await run_concurrent_ingest_and_reads(
             client, workload.batches, workload.sentinel_batches, target_read_rps=50
         )
         mismatches, closed_mutations, missing_adj, sha_before = await _verify_day_close_and_totals(
-            client, workload
+            client, workload, headers
         )
         race_ok, race_conf, race_bal = await run_online_gift_card_race(client)
         off_count, off_max, off_unflagged = await _verify_offline_gift_cards(client)
         loy_bal, loy_frozen, loy_fraud = await _verify_loyalty_convergence(client)
+        quarantined_rows = await _fetch_all_paginated(
+            client, "/reconciliation/quarantine", headers=headers
+        )
 
-        snap_final = await client.post("/admin/snapshot", timeout=30.0)
+        snap_final = await client.post("/admin/snapshot", headers=headers, timeout=30.0)
         snap_final.raise_for_status()
 
-        reb_snap = await client.post("/admin/rebuild", json={"use_snapshots": True}, timeout=120.0)
+        reb_snap = await client.post(
+            "/admin/rebuild", json={"use_snapshots": True}, headers=headers, timeout=120.0
+        )
         reb_snap.raise_for_status()
         reb_snap_data = reb_snap.json()
 
-        reb_full = await client.post("/admin/rebuild", json={"use_snapshots": False}, timeout=120.0)
+        reb_full = await client.post(
+            "/admin/rebuild", json={"use_snapshots": False}, headers=headers, timeout=120.0
+        )
         reb_full.raise_for_status()
         reb_full_data = reb_full.json()
 
-        after_totals = await client.get("/totals", timeout=30.0)
-        after_totals.raise_for_status()
-        sha_live_after = str(after_totals.json()["totals_sha256"])
+        _, sha_live_after = await _fetch_all_totals(client)
 
         assert load_metrics.partial_batches_observed == 0
         assert load_metrics.achieved_read_rps >= 40.0
@@ -241,6 +303,9 @@ async def run_full_invariant_suite(base_url: str, target_events: int = 100_000) 
             == reb_snap_data["totals_sha256"]
             == reb_full_data["totals_sha256"]
             == sha_live_after
+        )
+        assert reb_snap_data.get("aggregate_sha256", "") == reb_full_data.get(
+            "aggregate_sha256", ""
         )
 
         return HarnessSummary(
@@ -262,4 +327,7 @@ async def run_full_invariant_suite(base_url: str, target_events: int = 100_000) 
             sha_after_snapshot=str(reb_snap_data["totals_sha256"]),
             full_rebuild_ms=float(reb_full_data["elapsed_ms"]),
             snapshot_rebuild_ms=float(reb_snap_data["elapsed_ms"]),
+            quarantined_events_seen=len(quarantined_rows),
+            aggregate_sha_full=str(reb_full_data.get("aggregate_sha256", "")),
+            aggregate_sha_snapshot=str(reb_snap_data.get("aggregate_sha256", "")),
         )

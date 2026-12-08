@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from pos_ledger.domain.models import deterministic_lease_id
+
 
 @dataclass(frozen=True, slots=True)
 class OfflineCardScenario:
@@ -45,8 +47,18 @@ def simulate_40_offline_gift_cards(
         events: list[dict[str, Any]] = []
         total_spent = 0
         for s_idx, store_id in enumerate(stores):
-            spend = leased_minor if store_id == leased_store else unleased_cap
+            is_leased = store_id == leased_store
+            spend = leased_minor if is_leased else unleased_cap
             total_spent += spend
+            payload: dict[str, Any] = {
+                "card_id": card_id,
+                "amount_minor": spend,
+                "mode": "offline",
+            }
+            if is_leased:
+                payload["lease_id"] = str(deterministic_lease_id(card_id, store_id, 1))
+            else:
+                payload["auth_epoch"] = 0
             events.append(
                 {
                     "event_id": str(uuid4()),
@@ -55,11 +67,7 @@ def simulate_40_offline_gift_cards(
                     "terminal_id": f"T-OFF-{s_idx + 1}",
                     "occurred_at": now.isoformat(),
                     "business_day": "2026-12-07",
-                    "payload": {
-                        "card_id": card_id,
-                        "amount_minor": spend,
-                        "mode": "offline",
-                    },
+                    "payload": payload,
                 }
             )
 

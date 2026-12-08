@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import json
 import sys
 import time
 from datetime import UTC, date, datetime
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 import psycopg
@@ -28,7 +30,10 @@ def _replace_db_name(admin_url: str, db_name: str) -> str:
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
 
-async def run_10m_benchmark(admin_database_url: str) -> None:
+async def run_10m_benchmark(
+    admin_database_url: str,
+    output_json: Path | None = None,
+) -> dict[str, object]:
     """Seed 10M events in an isolated temp DB and benchmark snapshot-accelerated rebuild."""
     bench_url = _replace_db_name(admin_database_url, BENCH_DB_NAME)
 
@@ -132,6 +137,22 @@ async def run_10m_benchmark(admin_database_url: str) -> None:
             print(f"Rebuild duration     : {result.elapsed_ms:.1f} ms")
             print(f"Oracle SHA-256 match : {result.totals_sha256}")
             print("STATUS: PASS")
+
+            metrics: dict[str, object] = {
+                "total_events": ev_count,
+                "seed_seconds": round(seed_s, 3),
+                "snapshot_seq": result.snapshot_used_seq,
+                "snapshot_bytes": len(blob),
+                "events_replayed": result.events_replayed,
+                "rebuild_ms": round(result.elapsed_ms, 2),
+                "totals_sha256": result.totals_sha256,
+                "aggregate_sha256": result.aggregate_sha256,
+                "status": "PASS",
+            }
+            if output_json is not None:
+                output_json.parent.mkdir(parents=True, exist_ok=True)
+                output_json.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+            return metrics
     finally:
         async with await psycopg.AsyncConnection.connect(
             admin_database_url, autocommit=True
@@ -146,12 +167,18 @@ def main() -> None:
         "--database-url",
         default="postgresql://pos_ledger:pos_ledger_dev@127.0.0.1:5432/postgres",
     )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Optional path (e.g., harness/results/benchmark_10m.json) to write JSON metrics.",
+    )
     args = parser.parse_args()
     if sys.platform == "win32":
         with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
-            runner.run(run_10m_benchmark(args.database_url))
+            runner.run(run_10m_benchmark(args.database_url, output_json=args.output_json))
     else:
-        asyncio.run(run_10m_benchmark(args.database_url))
+        asyncio.run(run_10m_benchmark(args.database_url, output_json=args.output_json))
 
 
 if __name__ == "__main__":

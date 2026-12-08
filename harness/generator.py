@@ -12,6 +12,39 @@ SENTINEL_STORE = "S-SENTINEL"
 SENTINEL_BATCH_SIZE = 10
 SENTINEL_UNIT_MINOR = 1000
 SENTINEL_BATCH_COUNT = 60
+SENTINEL_BASE_DAY = date(2026, 1, 1)
+
+
+def _nth_prime(n: int) -> int:
+    """Return the n-th prime number (1-indexed) for deterministic batch-unique offsets."""
+    primes: list[int] = []
+    candidate = 2
+    while len(primes) < n:
+        if all(candidate % p != 0 for p in primes):
+            primes.append(candidate)
+        candidate += 1
+    return primes[-1]
+
+
+def compute_sentinel_expectations(
+    sentinel_batches: list[list[dict[str, Any]]],
+) -> dict[str, tuple[int, int, int]]:
+    """Compute exact (gross_sales, returns, net_total) expectations per sentinel marker_day."""
+    totals: dict[str, tuple[int, int, int]] = {}
+    for batch in sentinel_batches:
+        if not batch:
+            continue
+        day = str(batch[0]["business_day"])
+        gross = 0
+        returns = 0
+        for ev in batch:
+            amt = int(ev["payload"]["amount_minor"])
+            if ev["event_type"] == "sale":
+                gross += amt
+            elif ev["event_type"] == "return":
+                returns += amt
+        totals[day] = (gross, returns, gross - returns)
+    return totals
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +62,7 @@ class GeneratedWorkload:
     outage_stores: int
     oracle_net_totals: dict[tuple[str, str], int]
     oracle_adjustments: list[tuple[str, str, str, int]]
+    sentinel_expectations: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -300,19 +334,37 @@ def generate_100k_workload(seed: int = 2027, target_events: int = 100_000) -> Ge
 
     sentinel_batches: list[list[dict[str, Any]]] = []
     for b_idx in range(SENTINEL_BATCH_COUNT):
-        ts = datetime(2026, 12, 6, 12, b_idx % 59, tzinfo=UTC)
-        batch = [
+        marker_day = SENTINEL_BASE_DAY + timedelta(days=b_idx)
+        prime_offset = _nth_prime(b_idx + 10)
+        ts = datetime.combine(marker_day, datetime.min.time(), tzinfo=UTC) + timedelta(hours=12)
+        first_sale_id = str(uuid4())
+        batch: list[dict[str, Any]] = []
+        for s_idx in range(SENTINEL_BATCH_SIZE - 1):
+            sale_id = first_sale_id if s_idx == 0 else str(uuid4())
+            amount_minor = SENTINEL_UNIT_MINOR + prime_offset * (s_idx + 1)
+            batch.append(
+                _make_event(
+                    "sale",
+                    SENTINEL_STORE,
+                    "T-SENT",
+                    ts,
+                    marker_day,
+                    {"sale_id": sale_id, "amount_minor": amount_minor},
+                )
+            )
+        partial_return_minor = 300 + prime_offset
+        batch.append(
             _make_event(
-                "sale",
+                "return",
                 SENTINEL_STORE,
                 "T-SENT",
-                ts,
-                DAY_1,
-                {"sale_id": str(uuid4()), "amount_minor": SENTINEL_UNIT_MINOR},
+                ts + timedelta(minutes=1),
+                marker_day,
+                {"sale_id": first_sale_id, "amount_minor": partial_return_minor},
             )
-            for _ in range(SENTINEL_BATCH_SIZE)
-        ]
+        )
         sentinel_batches.append(batch)
+    sentinel_expectations = compute_sentinel_expectations(sentinel_batches)
 
     closed_stores = [f"S-{i:03d}" for i in range(1, 21)]
     closed_store_days = [(s, DAY_1) for s in closed_stores]
@@ -371,4 +423,5 @@ def generate_100k_workload(seed: int = 2027, target_events: int = 100_000) -> Ge
         outage_stores=20,
         oracle_net_totals=oracle_totals,
         oracle_adjustments=oracle_adjs,
+        sentinel_expectations=sentinel_expectations,
     )

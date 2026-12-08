@@ -8,11 +8,7 @@ from uuid import uuid4
 
 import httpx
 
-from harness.generator import (
-    SENTINEL_BATCH_SIZE,
-    SENTINEL_STORE,
-    SENTINEL_UNIT_MINOR,
-)
+from harness.generator import SENTINEL_STORE, compute_sentinel_expectations
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,22 +45,34 @@ async def run_concurrent_ingest_and_reads(
     sentinel_batches: list[list[dict[str, Any]]],
     target_read_rps: int = 50,
 ) -> LoadRunMetrics:
-    """Upload batches concurrently while polling sentinel totals at >= 50 req/s."""
+    """Upload batches concurrently while polling sentinel marker-days at >= 50 req/s."""
     stop_event = asyncio.Event()
     partial_batches = 0
     total_reads = 0
-    expected_batch_total = SENTINEL_BATCH_SIZE * SENTINEL_UNIT_MINOR
+    expected_by_day = compute_sentinel_expectations(sentinel_batches)
 
     async def reader_worker() -> None:
         nonlocal partial_batches, total_reads
         interval = 1.0 / max(1, target_read_rps)
         while not stop_event.is_set():
             tick_start = time.perf_counter()
-            resp = await client.get(f"/stores/{SENTINEL_STORE}/totals", timeout=15.0)
+            resp = await client.get(
+                f"/stores/{SENTINEL_STORE}/totals",
+                params={"limit": 500},
+                timeout=15.0,
+            )
             resp.raise_for_status()
             total_reads += 1
             for row in resp.json()["totals"]:
-                if int(row["net_total_minor"]) % expected_batch_total != 0:
+                expected = expected_by_day.get(str(row["business_day"]))
+                if expected is None:
+                    continue
+                observed = (
+                    int(row["gross_sales_minor"]),
+                    int(row["returns_minor"]),
+                    int(row["net_total_minor"]),
+                )
+                if observed not in ((0, 0, 0), expected):
                     partial_batches += 1
             elapsed = time.perf_counter() - tick_start
             if elapsed < interval:
