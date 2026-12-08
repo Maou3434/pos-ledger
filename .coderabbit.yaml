@@ -1,0 +1,25 @@
+language: en-US
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "src/**"
+      instructions: >-
+        Enforce Cyclomatic Complexity <= 10, functions <= 60 lines, <= 5 parameters,
+        strict separation between pure domain logic and I/O adapters, and zero silent error swallowing.
+    - path: "tests/**"
+      instructions: >-
+        Verify Arrange-Act-Assert structure, deterministic inputs (no live network or flaky timing),
+        boundary/error-path coverage, and mocking only at I/O boundaries.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Check least-privilege permissions, pinned action versions, and non-bypassable quality gates.
+chat:
+  auto_reply: true
