@@ -1,0 +1,39 @@
+{
+  "total_events": 10000000,
+  "event_mix": {
+    "segment_1_bulk_loyalty_earn": 9940000,
+    "segment_2_pre_snapshot_mixed": 10000,
+    "segment_3_tail_mixed": 50000
+  },
+  "seed_seconds": 661.038,
+  "snapshot_seq": 9950000,
+  "snapshot_bytes": 183622,
+  "events_replayed": 50000,
+  "rebuild_ms": 1134.36,
+  "totals_sha256": "7594b2058099b866099f772f08d382c207ae69edbf4dbcee7d477baaf2c48b4e",
+  "aggregate_sha256": "c8fc999944ecac6a7d1d29b84a69982de5eab94b2b9b38de46cdc355a30a8895",
+  "projection_hashes": {
+    "store_totals_sha256": "7594b2058099b866099f772f08d382c207ae69edbf4dbcee7d477baaf2c48b4e",
+    "adjustments_sha256": "90a67a0d11f9f5da6be0042b15c73d064aabe6f6e19c7e391fad607dde5b2275",
+    "sales_index_sha256": "97951c4c1dced6601993d997dd60eabef1e5d8eb301e8a261af81b4f2c73ecd5",
+    "parked_returns_sha256": "4513ac2f491dca6c7f53e0ca2fe7f56d26542cf74060858f3231492d4a0dd35e",
+    "gift_cards_sha256": "59108e8f9274cb9e6a9e0c3751aa32a835d600d3f7c6bdedaddb624daff9c0fa",
+    "loyalty_sha256": "9de786ab93f6b19963af2f2424f6455f9de91b5e1a543ddb79580443dad98b65",
+    "quarantine_sha256": "dc2727268f10ee050e965ddf783c8384ab6670bb12ccf2ad45535c96dcbd873e",
+    "aggregate_sha256": "c8fc999944ecac6a7d1d29b84a69982de5eab94b2b9b38de46cdc355a30a8895"
+  },
+  "table_counts": {
+    "store_daily_totals": 186,
+    "day_adjustments": 2,
+    "sales_index": 35992,
+    "parked_returns": 2,
+    "gift_cards": 1,
+    "gift_card_leases": 1,
+    "gift_card_offline_usage": 3,
+    "gift_card_overspends": 2,
+    "loyalty_accounts": 10001,
+    "loyalty_negative_events": 1,
+    "quarantined_events": 4
+  },
+  "status": "PASS"
+}

@@ -1,0 +1,29 @@
+{
+  "load_metrics": {
+    "total_reads": 5281,
+    "achieved_read_rps": 65.49391346248647,
+    "partial_batches_observed": 0,
+    "ingest_elapsed_s": 80.63344700000016,
+    "batches_uploaded": 259
+  },
+  "oracle_mismatches": 0,
+  "closed_day_mutations": 0,
+  "missing_adjustments": 0,
+  "online_race_ok": 1,
+  "online_race_conflicts": 19,
+  "online_final_balance": 1000,
+  "offline_cards_tested": 40,
+  "offline_max_overspend": 1600,
+  "offline_unflagged_overspends": 0,
+  "loyalty_converged_balance": -600,
+  "loyalty_burn_frozen": true,
+  "loyalty_fraud_flagged": true,
+  "sha_before": "b8e39fb915a4a70c91c8bacf2704e9b900a5c3d5dc905f1a7c461d40aea67f81",
+  "sha_after_full": "b8e39fb915a4a70c91c8bacf2704e9b900a5c3d5dc905f1a7c461d40aea67f81",
+  "sha_after_snapshot": "b8e39fb915a4a70c91c8bacf2704e9b900a5c3d5dc905f1a7c461d40aea67f81",
+  "full_rebuild_ms": 28425.384961999953,
+  "snapshot_rebuild_ms": 816.0481649999838,
+  "quarantined_events_seen": 0,
+  "aggregate_sha_full": "5ce1bec224bbf11231258b9b20d98ad3e855f68fa2da5110073cf029114eab8f",
+  "aggregate_sha_snapshot": "5ce1bec224bbf11231258b9b20d98ad3e855f68fa2da5110073cf029114eab8f"
+}

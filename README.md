@@ -106,7 +106,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_submission
 
 ## Verification & Test Status (Directly Observed)
 
-All results below were **directly observed** on the current remediated codebase (`uv run` native Windows environment, Docker Desktop / PostgreSQL 16 offline):
+All results below were **directly observed** at commit `0e7f308` on Windows 11 (`10.0.26200`, 13th Gen Intel Core i7-13620H 10c/16t, 15.6 GB RAM) against Docker Desktop (`29.1.2`) with Compose container limits (`postgres: 1g`, `api-1: 512m`, `api-2: 512m`, `nginx: 128m`, `scheduler: 256m`):
 
 - **Static & Complexity Gates:**
   - `uv run ruff format --check .` — **Passed** (`68 files already formatted`)
@@ -115,11 +115,18 @@ All results below were **directly observed** on the current remediated codebase 
   - `uv run lizard -C 10 -L 60 -a 5 src/` — **Passed** (`32` files analyzed, `5,266` NLOC, `229` functions, `0` warnings; `CCN <= 10`, `<= 60` lines, `<= 5` parameters)
   - `uv run pip-audit` — **Passed** (`No known vulnerabilities found`)
   - `docker compose config -q` — **Passed** (`exit 0`)
-- **Local Automated Test Suite (`uv run pytest`):**
-  - **70 passed, 4 skipped**, **`96.49%` line coverage** on `src/pos_ledger` (exceeding the `80%` threshold).
-  - Executed suites: `tests/unit/` (mandatory offline auth evidence & gift cards, totals/return/void state machine, loyalty PN-counter & online mode, v2 snapshots & 7-projection hashing, API routes/fail-closed production auth/SQL cursor pagination, PostgreSQL adapter boundary, scheduler/timezone helpers, **differential PG-vs-memory parity across all 11 read models**, and **complete 7-projection snapshot-vs-full-replay parity proof for `harness/benchmark_10m.py`**) + `tests/chaos/test_chaos_local.py` (9 local black-box fault-injection scenarios).
-- **Live PostgreSQL 16 / Docker Compose Suites (`4` tests skipped locally without Docker):**
-  - `tests/integration/test_postgres_concurrency.py` (`1` test), `tests/e2e/test_worked_examples_e2e.py` (`1` test), `tests/chaos/test_chaos_live.py` (`2` tests including `docker kill -s KILL pos-ledger-api-1`), plus `harness.run_all` and `harness.benchmark_10m` require `POS_LEDGER_RUN_LIVE_TESTS=1` and a running Docker / PostgreSQL 16 stack and have not been run against the post-remediation code in this offline-Docker environment. See [harness/README.md](./harness/README.md) for exact live invocation and `--output-json` evidence generation under `harness/results/`.
+- **Full Automated Test Suite (Live Docker + PostgreSQL 16, `POS_LEDGER_RUN_LIVE_TESTS=1`):**
+  - Command: `NGINX_PORT=18080 ADMIN_API_TOKEN=pos-ledger-live-test-token POS_LEDGER_RUN_LIVE_TESTS=1 BASE_URL=http://127.0.0.1:18080 DATABASE_URL=postgresql://pos_ledger:pos_ledger_dev@127.0.0.1:5432/pos_ledger uv run pytest`
+  - **74 passed, 0 skipped** in `18.43s`, **`96.62%` line coverage** on `src/pos_ledger` (`2,335` statements, `79` missed).
+  - Includes all unit suites (`tests/unit/`), 9 local chaos scenarios (`tests/chaos/test_chaos_local.py`), live PG16 concurrency (`tests/integration/test_postgres_concurrency.py`), live E2E worked examples (`tests/e2e/test_worked_examples_e2e.py`), and live PG16 + `docker kill -s KILL pos-ledger-api-1` failover/recovery (`tests/chaos/test_chaos_live.py`).
+- **Live 100,000-Event Verification Harness (`harness.run_all`, 1 run):**
+  - Command: `uv run python -m harness.run_all --base-url http://127.0.0.1:18080 --output-json harness/results/harness_summary.json`
+  - Evidence artifact: [harness/results/harness_summary.json](./harness/results/harness_summary.json)
+  - **ALL INVARIANTS PASSED**: `259` batches in `80.63s`, `5,281` concurrent reads (`65.5 req/s`), `0` partial batches observed, `0` oracle mismatches, `0` closed-day mutations, `0` missing adjustments, online GC race `1` ok / `19` declined (`bal=1000`), offline GC `40` cards (`max_overspend=1600`, `0` unflagged), loyalty converged (`bal=-600`, `burn_frozen=True`, `fraud_flagged=True`), snapshot rebuild `816.0 ms` vs full rebuild `28,425.4 ms` (`34.8x` speedup) with identical `totals_sha256` (`b8e39fb9...`) and `aggregate_sha256` (`5ce1bec2...`).
+- **Live 10,000,000-Event Complete 7-Projection Rebuild Benchmark (`harness.benchmark_10m`, 1 run):**
+  - Command: `uv run python -m harness.benchmark_10m --database-url postgresql://pos_ledger:pos_ledger_dev@127.0.0.1:5432/postgres --output-json harness/results/benchmark_10m.json`
+  - Evidence artifact: [harness/results/benchmark_10m.json](./harness/results/benchmark_10m.json)
+  - **PASS**: `10,000,000` events (`9,940,000` bulk loyalty + `10,000` pre-snapshot mixed + `50,000` tail mixed; seeded in `661.04s`), complete v2 snapshot at `seq = 9,950,000` (`183,622` bytes), `50,000` tail events replayed in **`1,134.4 ms`**, matching independent full-state oracle across `totals_sha256` (`7594b205...`), `aggregate_sha256` (`c8fc9999...`), all 7 individual projection hashes, and all 11 read-model table row counts.
 
 ---
 
