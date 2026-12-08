@@ -39,6 +39,7 @@ services:
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
       SNAPSHOT_INTERVAL_EVENTS: ${SNAPSHOT_INTERVAL_EVENTS:-100000}
       STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      APP_ENV: ${APP_ENV:-development}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     depends_on:
       postgres:
@@ -63,6 +64,7 @@ services:
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
       SNAPSHOT_INTERVAL_EVENTS: ${SNAPSHOT_INTERVAL_EVENTS:-100000}
       STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      APP_ENV: ${APP_ENV:-development}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     depends_on:
       postgres:
@@ -99,6 +101,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://pos_ledger:pos_ledger_dev@postgres:5432/pos_ledger}
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
       STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      APP_ENV: ${APP_ENV:-development}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
       SCHEDULER_TARGET_URL: http://nginx:80
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}

@@ -1,8 +1,8 @@
 """Gift card provisioning, escrow leases, offline policy, and online redemption endpoints."""
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 
-from pos_ledger.api.deps import get_repo
+from pos_ledger.api.deps import get_repo, require_admin_token
 from pos_ledger.api.schemas import (
     GiftCardCreateIn,
     GiftCardLeaseIn,
@@ -29,7 +29,12 @@ def _to_card_out(c: GiftCardState) -> GiftCardOut:
     )
 
 
-@router.post("/gift-cards", response_model=GiftCardOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/gift-cards",
+    response_model=GiftCardOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_admin_token)],
+)
 async def create_gift_card(body: GiftCardCreateIn, request: Request) -> GiftCardOut:
     """Issue or top up a gift card."""
     repo = get_repo(request)
@@ -42,7 +47,11 @@ async def create_gift_card(body: GiftCardCreateIn, request: Request) -> GiftCard
     return _to_card_out(card)
 
 
-@router.get("/gift-cards/overspends", response_model=list[GiftCardOverspendOut])
+@router.get(
+    "/gift-cards/overspends",
+    response_model=list[GiftCardOverspendOut],
+    dependencies=[Depends(require_admin_token)],
+)
 async def list_gift_card_overspends(
     request: Request,
     limit: int = Query(default=200, ge=1, le=1000),
@@ -70,7 +79,11 @@ async def get_gift_card(card_id: str, request: Request) -> GiftCardOut:
     return _to_card_out(await repo.get_gift_card(card_id))
 
 
-@router.post("/gift-cards/{card_id}/leases", response_model=GiftCardOut)
+@router.post(
+    "/gift-cards/{card_id}/leases",
+    response_model=GiftCardOut,
+    dependencies=[Depends(require_admin_token)],
+)
 async def grant_gift_card_lease(
     card_id: str, body: GiftCardLeaseIn, request: Request
 ) -> GiftCardOut:

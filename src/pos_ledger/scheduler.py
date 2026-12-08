@@ -116,6 +116,7 @@ async def run_scheduler_tick(
             close_resp = await client.post(
                 f"{settings.scheduler_target_url}/days/close",
                 json={"store_id": row["store_id"], "business_day": row["business_day"]},
+                headers=headers,
                 timeout=10.0,
             )
             close_resp.raise_for_status()

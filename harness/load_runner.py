@@ -108,11 +108,17 @@ async def run_concurrent_ingest_and_reads(
     )
 
 
-async def run_online_gift_card_race(client: httpx.AsyncClient) -> tuple[int, int, int]:
+async def run_online_gift_card_race(
+    client: httpx.AsyncClient,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, int, int]:
     """Fire 20 concurrent $20 online redemptions on a $30 card; exactly 1 must succeed."""
     card_id = f"GC-ONLINE-{uuid4().hex[:8]}"
     create_resp = await client.post(
-        "/gift-cards", json={"card_id": card_id, "balance_minor": 3000}, timeout=15.0
+        "/gift-cards",
+        json={"card_id": card_id, "balance_minor": 3000},
+        headers=headers or {},
+        timeout=15.0,
     )
     create_resp.raise_for_status()
 

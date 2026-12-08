@@ -1,8 +1,8 @@
 """Event ingestion and day-close endpoints."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
-from pos_ledger.api.deps import get_repo, get_settings
+from pos_ledger.api.deps import get_repo, get_settings, require_admin_token
 from pos_ledger.api.schemas import BatchIngestOut, DayCloseIn, DayCloseOut, EventBatchIn
 from pos_ledger.domain.models import LedgerEvent
 from pos_ledger.domain.totals import business_day_for_timestamp
@@ -48,7 +48,11 @@ async def ingest_events_batch(body: EventBatchIn, request: Request) -> BatchInge
     )
 
 
-@router.post("/days/close", response_model=DayCloseOut)
+@router.post(
+    "/days/close",
+    response_model=DayCloseOut,
+    dependencies=[Depends(require_admin_token)],
+)
 async def close_business_day(body: DayCloseIn, request: Request) -> DayCloseOut:
     """Idempotently close a store's business day via a persisted day_closed event."""
     repo = get_repo(request)

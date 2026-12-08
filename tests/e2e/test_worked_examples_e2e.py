@@ -159,7 +159,9 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                 ]
             },
         )
-        await client.post("/days/close", json={"store_id": s_dc, "business_day": mon})
+        await client.post(
+            "/days/close", json={"store_id": s_dc, "business_day": mon}, headers=headers
+        )
         late_id = str(uuid4())
         await client.post(
             "/events/batch",
@@ -200,10 +202,12 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                 "max_offline_overspend_minor": 2000,
                 "per_store_offline_cap_minor": 2500,
             },
+            headers=headers,
         )
         lease_resp = await client.post(
             f"/gift-cards/{gc_off}/leases",
             json={"store_id": f"S-X-{tag}", "leased_minor": 2500},
+            headers=headers,
         )
         assert lease_resp.status_code == 200
         excess_ev_id = str(uuid4())
@@ -260,7 +264,7 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
         assert gc_off_state["overspend_minor"] == 300
         assert gc_off_state["flagged_overspend"] is True
 
-        overspends = (await client.get("/gift-cards/overspends")).json()
+        overspends = (await client.get("/gift-cards/overspends", headers=headers)).json()
         assert any(o["card_id"] == gc_off and o["overspend_minor"] == 300 for o in overspends)
 
         q_rows = (
@@ -275,7 +279,9 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
 
         # 6. Gift card online ($30 balance, two concurrent $20 spends -> 1 succeeds, $10 left)
         gc_on = f"GC-E2E-ON-{tag}"
-        await client.post("/gift-cards", json={"card_id": gc_on, "balance_minor": 3000})
+        await client.post(
+            "/gift-cards", json={"card_id": gc_on, "balance_minor": 3000}, headers=headers
+        )
 
         async def redeem_20(i: int) -> int:
             resp = await client.post(

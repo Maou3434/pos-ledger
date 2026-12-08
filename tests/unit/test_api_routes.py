@@ -1,12 +1,18 @@
 """Unit tests for FastAPI routes using InMemoryLedgerRepository."""
 
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
+import pytest
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from harness.generator import SENTINEL_STORE, compute_sentinel_expectations, generate_100k_workload
+from pydantic import ValidationError
 
 from pos_ledger.api.app import create_app
+from pos_ledger.api.deps import require_admin_token
 from pos_ledger.config import Settings
 from pos_ledger.repo.memory import InMemoryLedgerRepository
 
@@ -496,6 +502,128 @@ def test_admin_auth_enforced_and_scheduler_state_persisted() -> None:
         assert snap_resp.json()["aggregate_sha256"]
         assert "quarantine_sha256" in snap_resp.json()["projection_hashes"]
         assert reb_resp.json()["aggregate_sha256"] == snap_resp.json()["aggregate_sha256"]
+
+
+def test_gift_card_day_close_overspend_auth_and_production_fail_closed() -> None:
+    # Arrange: Settings validation enforces non-empty ADMIN_API_TOKEN when APP_ENV=production
+    with pytest.raises(ValidationError, match="app_env"):
+        Settings(app_env="staging")
+    with pytest.raises(ValidationError, match="ADMIN_API_TOKEN"):
+        Settings(app_env="production", admin_api_token=None)
+    blank_token = " " * 3
+    with pytest.raises(ValidationError, match="ADMIN_API_TOKEN"):
+        Settings(app_env="production", admin_api_token=blank_token)
+    prod_token = f"prod-{uuid4()}"
+    prod_settings = Settings(app_env="production", admin_api_token=prod_token)
+    assert prod_settings.app_env == "production"
+
+    # Defense-in-depth runtime check fails closed (503) if production app state has blank token
+    unconfigured_prod = Settings.model_construct(app_env="production", admin_api_token=blank_token)
+    fake_req = cast(
+        Request,
+        SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=unconfigured_prod))),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        require_admin_token(fake_req)
+    assert exc_info.value.status_code == 503
+
+    token = f"tok-{uuid4()}"
+    with _client(admin_token=token) as client:
+        # Act & Assert: protected mutations/audit fail with 401/403 and succeed with valid token
+        assert (
+            client.post("/gift-cards", json={"card_id": "GC-A", "balance_minor": 1000}).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/gift-cards",
+                json={"card_id": "GC-A", "balance_minor": 1000},
+                headers={"X-Admin-Token": "wrong"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/gift-cards",
+                json={"card_id": "GC-A", "balance_minor": 1000},
+                headers={"X-Admin-Token": token},
+            ).status_code
+            == 201
+        )
+
+        assert (
+            client.post(
+                "/gift-cards/GC-A/leases",
+                json={"store_id": "S-1", "leased_minor": 400},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/gift-cards/GC-A/leases",
+                json={"store_id": "S-1", "leased_minor": 400},
+                headers={"Authorization": "Bearer wrong"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/gift-cards/GC-A/leases",
+                json={"store_id": "S-1", "leased_minor": 400},
+                headers={"Authorization": f"Bearer {token}"},
+            ).status_code
+            == 200
+        )
+
+        assert client.get("/gift-cards/overspends").status_code == 401
+        assert (
+            client.get("/gift-cards/overspends", headers={"X-Admin-Token": "wrong"}).status_code
+            == 403
+        )
+        assert (
+            client.get("/gift-cards/overspends", headers={"X-Admin-Token": token}).status_code
+            == 200
+        )
+
+        assert (
+            client.post(
+                "/days/close",
+                json={"store_id": "S-1", "business_day": "2026-12-08"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/days/close",
+                json={"store_id": "S-1", "business_day": "2026-12-08"},
+                headers={"X-Admin-Token": "wrong"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/days/close",
+                json={"store_id": "S-1", "business_day": "2026-12-08"},
+                headers={"Authorization": f"Bearer {token}"},
+            ).status_code
+            == 200
+        )
+
+        # Ordinary gift-card reads, offline-policy, and online redeem remain accessible
+        assert client.get("/gift-cards/GC-A").status_code == 200
+        assert client.get("/gift-cards/GC-A/offline-policy?store_id=S-1").status_code == 200
+        assert (
+            client.post(
+                "/gift-cards/GC-A/redeem",
+                json={
+                    "event_id": str(uuid4()),
+                    "store_id": "S-2",
+                    "terminal_id": "T-1",
+                    "amount_minor": 200,
+                },
+            ).status_code
+            == 200
+        )
 
 
 def test_pagination_preserves_full_totals_sha256_and_quarantine_filters() -> None:

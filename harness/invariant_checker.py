@@ -111,6 +111,7 @@ async def _verify_day_close_and_totals(
         close_resp = await client.post(
             "/days/close",
             json={"store_id": store_id, "business_day": bday.isoformat()},
+            headers=headers,
             timeout=15.0,
         )
         close_resp.raise_for_status()
@@ -153,7 +154,10 @@ async def _verify_day_close_and_totals(
     return mismatches, closed_mutations, missing_adj, after_sha
 
 
-async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, int, int]:
+async def _verify_offline_gift_cards(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+) -> tuple[int, int, int]:
     """Verify 40 offline gift cards across 2-5 offline stores stay bounded and flagged."""
     scenarios = simulate_40_offline_gift_cards()
     all_events: list[dict[str, Any]] = []
@@ -166,6 +170,7 @@ async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, in
                 "max_offline_overspend_minor": sc.max_offline_overspend_minor,
                 "per_store_offline_cap_minor": sc.per_store_offline_cap_minor,
             },
+            headers=headers,
             timeout=15.0,
         )
         c_resp.raise_for_status()
@@ -173,6 +178,7 @@ async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, in
             l_resp = await client.post(
                 f"/gift-cards/{sc.card_id}/leases",
                 json={"store_id": sc.leased_store, "leased_minor": sc.leased_minor},
+                headers=headers,
                 timeout=15.0,
             )
             l_resp.raise_for_status()
@@ -184,7 +190,7 @@ async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, in
         )
         resp.raise_for_status()
 
-    overspends = await _fetch_all_paginated(client, "/gift-cards/overspends")
+    overspends = await _fetch_all_paginated(client, "/gift-cards/overspends", headers=headers)
     logged_cards = {o["card_id"] for o in overspends}
 
     max_over = 0
@@ -265,8 +271,8 @@ async def run_full_invariant_suite(
         mismatches, closed_mutations, missing_adj, sha_before = await _verify_day_close_and_totals(
             client, workload, headers
         )
-        race_ok, race_conf, race_bal = await run_online_gift_card_race(client)
-        off_count, off_max, off_unflagged = await _verify_offline_gift_cards(client)
+        race_ok, race_conf, race_bal = await run_online_gift_card_race(client, headers=headers)
+        off_count, off_max, off_unflagged = await _verify_offline_gift_cards(client, headers)
         loy_bal, loy_frozen, loy_fraud = await _verify_loyalty_convergence(client)
         quarantined_rows = await _fetch_all_paginated(
             client, "/reconciliation/quarantine", headers=headers

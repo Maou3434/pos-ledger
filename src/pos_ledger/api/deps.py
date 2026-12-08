@@ -34,9 +34,15 @@ def _extract_admin_token(request: Request) -> str | None:
 
 
 def require_admin_token(request: Request) -> None:
-    """Enforce constant-time admin token check when admin_api_token is configured."""
-    expected = get_settings(request).admin_api_token
+    """Enforce constant-time admin token check, failing closed in production mode."""
+    settings = get_settings(request)
+    expected = (settings.admin_api_token or "").strip()
     if not expected:
+        if settings.app_env == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin authentication is not configured",
+            )
         return
 
     provided = _extract_admin_token(request)

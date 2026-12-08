@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     day_close_hour_local: int = 2
     snapshot_interval_events: int = 100_000
     store_timezone: str = "UTC"
+    app_env: str = "development"
     admin_api_token: str | None = None
     scheduler_target_url: str = "http://nginx:80"
     scheduler_poll_seconds: int = 30
@@ -57,6 +58,24 @@ class Settings(BaseSettings):
     def validate_store_timezone(cls, value: str) -> str:
         """Reject unrecognized store timezone strings at configuration load."""
         return _validate_timezone(value)
+
+    @field_validator("app_env")
+    @classmethod
+    def validate_app_env(cls, value: str) -> str:
+        """Normalize and restrict app_env to development or production."""
+        normalized = value.strip().lower()
+        if normalized not in {"development", "production"}:
+            raise ValueError(f"Invalid app_env: {value!r} (expected development or production)")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_production_auth(self) -> "Settings":
+        """Fail closed when running in production without an admin API token."""
+        if self.app_env == "production" and (
+            self.admin_api_token is None or not self.admin_api_token.strip()
+        ):
+            raise ValueError("ADMIN_API_TOKEN must be set when APP_ENV=production")
+        return self
 
     def to_ledger_config(self) -> LedgerConfig:
         """Return an immutable domain-layer configuration snapshot."""
