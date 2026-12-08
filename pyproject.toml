@@ -8,14 +8,23 @@ version = "0.1.0"
 description = "Offline-first POS ledger with gift card protection (Aptos P2)"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+  "fastapi>=0.115.0",
+  "httpx>=0.27.0",
+  "psycopg[binary,pool]>=3.2.0",
+  "pydantic>=2.9.0",
+  "pydantic-settings>=2.6.0",
+  "uvicorn[standard]>=0.32.0",
+]
 
 [dependency-groups]
 dev = [
+  "anyio>=4.6.0",
   "lizard>=1.17.10",
   "mypy>=1.13.0",
   "pip-audit>=2.7.3",
   "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
   "pytest-cov>=6.0.0",
   "ruff>=0.8.0",
 ]
@@ -26,7 +35,7 @@ packages = ["src/pos_ledger"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "tests", "harness"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "S", "C90", "PT", "SIM"]
@@ -36,6 +45,7 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101"]
+"harness/**/*.py" = ["S101", "S311"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -44,8 +54,14 @@ warn_unreachable = true
 mypy_path = "src"
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "integration: tests requiring live PostgreSQL 16 (enabled via POS_LEDGER_RUN_LIVE_TESTS=1)",
+  "e2e: end-to-end tests requiring live Docker Compose stack (enabled via POS_LEDGER_RUN_LIVE_TESTS=1)",
+]
 addopts = [
   "--strict-markers",
   "--cov=src/pos_ledger",
