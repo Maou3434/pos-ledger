@@ -21,7 +21,13 @@ def _base_url() -> str:
     return os.getenv("BASE_URL", "http://127.0.0.1:8080")
 
 
+def _admin_headers() -> dict[str, str]:
+    token = os.getenv("ADMIN_API_TOKEN", "")
+    return {"X-Admin-Token": token} if token else {}
+
+
 async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None:
+    headers = _admin_headers()
     async with httpx.AsyncClient(base_url=_base_url(), timeout=15.0, trust_env=False) as client:
         # 0. Verify both api-1 and api-2 respond via Nginx round-robin
         seen_replicas: set[str] = set()
@@ -181,7 +187,10 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
         assert adjs[0]["original_business_day"] == mon
         assert adjs[0]["delta_minor"] == 450
 
-        # 5. Gift card offline ($30 balance, $25 at X & Y -> $20 overspend flagged)
+        # 5. Gift card offline:
+        # (a) leased store S-X ($25) + 2 unleased fallback stores S-Y & S-Z ($4 each = C_fallback)
+        #     -> $33 total on $30 card => $3 overspend flagged & logged (within H_c = $20)
+        # (b) unleased store S-EXCESS submits $15 (> C_fallback = $4) -> quarantined, zero mutation
         gc_off = f"GC-E2E-OFF-{tag}"
         await client.post(
             "/gift-cards",
@@ -192,7 +201,13 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                 "per_store_offline_cap_minor": 2500,
             },
         )
-        await client.post(
+        lease_resp = await client.post(
+            f"/gift-cards/{gc_off}/leases",
+            json={"store_id": f"S-X-{tag}", "leased_minor": 2500},
+        )
+        assert lease_resp.status_code == 200
+        excess_ev_id = str(uuid4())
+        off_batch = await client.post(
             "/events/batch",
             json={
                 "events": [
@@ -212,14 +227,51 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                         "terminal_id": "T-1",
                         "occurred_at": mon_ts,
                         "business_day": mon,
-                        "payload": {"card_id": gc_off, "amount_minor": 2500, "mode": "offline"},
+                        "payload": {"card_id": gc_off, "amount_minor": 400, "mode": "offline"},
+                    },
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_redeem",
+                        "store_id": f"S-Z-{tag}",
+                        "terminal_id": "T-1",
+                        "occurred_at": mon_ts,
+                        "business_day": mon,
+                        "payload": {"card_id": gc_off, "amount_minor": 400, "mode": "offline"},
+                    },
+                    {
+                        "event_id": excess_ev_id,
+                        "event_type": "giftcard_redeem",
+                        "store_id": f"S-EXCESS-{tag}",
+                        "terminal_id": "T-1",
+                        "occurred_at": mon_ts,
+                        "business_day": mon,
+                        "payload": {"card_id": gc_off, "amount_minor": 1500, "mode": "offline"},
                     },
                 ]
             },
         )
+        assert off_batch.status_code == 200
+        off_batch_body = off_batch.json()
+        assert off_batch_body["accepted"] == 3
+        assert off_batch_body["quarantined"] == 1
+
         gc_off_state = (await client.get(f"/gift-cards/{gc_off}")).json()
-        assert gc_off_state["overspend_minor"] == 2000
+        assert gc_off_state["balance_minor"] == -300
+        assert gc_off_state["overspend_minor"] == 300
         assert gc_off_state["flagged_overspend"] is True
+
+        overspends = (await client.get("/gift-cards/overspends")).json()
+        assert any(o["card_id"] == gc_off and o["overspend_minor"] == 300 for o in overspends)
+
+        q_rows = (
+            await client.get(
+                f"/reconciliation/quarantine?store_id=S-EXCESS-{tag}",
+                headers=headers,
+            )
+        ).json()
+        assert len(q_rows) == 1
+        assert q_rows[0]["event_id"] == excess_ev_id
+        assert q_rows[0]["reason_code"] == "GC_EXCEEDS_FALLBACK_ALLOWANCE"
 
         # 6. Gift card online ($30 balance, two concurrent $20 spends -> 1 succeeds, $10 left)
         gc_on = f"GC-E2E-ON-{tag}"
@@ -281,7 +333,11 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
         assert loy["balance"] == -100
         assert loy["burn_frozen"] is True
 
-        # 8. Rebuild read models -> SHA-256 identical before & after
+        # 8. Rebuild read models -> totals_sha256 and aggregate_sha256 match
         sha_before = (await client.get("/totals")).json()["totals_sha256"]
-        reb = (await client.post("/admin/rebuild", json={"use_snapshots": False})).json()
+        reb = (
+            await client.post("/admin/rebuild", json={"use_snapshots": False}, headers=headers)
+        ).json()
         assert reb["totals_sha256"] == sha_before
+        assert reb["aggregate_sha256"]
+        assert "quarantine_sha256" in reb["projection_hashes"]
