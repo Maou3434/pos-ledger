@@ -184,6 +184,36 @@ def test_live_postgres_chaos_suite() -> None:
     _run_pg_coro(run)
 
 
+def _run_docker_api1(docker_bin: str, action: str) -> subprocess.CompletedProcess[str]:
+    """Run a fixed Docker kill or start subcommand on pos-ledger-api-1."""
+    args = (
+        [docker_bin, "kill", "-s", "KILL", "pos-ledger-api-1"]
+        if action == "kill"
+        else [docker_bin, "start", "pos-ledger-api-1"]
+    )
+    return subprocess.run(  # noqa: S603 - fixed docker CLI subcommand on test container
+        args,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+async def _wait_for_api1_healthy(client: httpx.AsyncClient) -> None:
+    """Poll /health through Nginx until restarted pos-ledger-api-1 reports healthy."""
+    for _ in range(30):
+        try:
+            hr = await client.get("/health")
+            if hr.status_code == 200:
+                body = hr.json()
+                if body.get("replica_id") == "api-1" and body.get("db") == "ok":
+                    return
+        except httpx.HTTPError:
+            pass
+        await asyncio.sleep(1.0)
+    raise AssertionError("pos-ledger-api-1 did not recover healthy within 30s")
+
+
 @_LIVE_SKIP
 @pytest.mark.e2e
 async def test_live_docker_kill_api1_during_ingest_retry_and_rebuild() -> None:
@@ -220,37 +250,34 @@ async def test_live_docker_kill_api1_during_ingest_retry_and_rebuild() -> None:
                 pass
             return await client.post("/events/batch", json={"events": batch})
 
-        def kill_api1() -> subprocess.CompletedProcess[str]:
-            return subprocess.run(  # noqa: S603
-                [docker_bin, "kill", "-s", "KILL", "pos-ledger-api-1"],
-                capture_output=True,
-                text=True,
-                check=False,
+        try:
+            submit_task = asyncio.create_task(submit_with_retry())
+            kill_res = await asyncio.to_thread(_run_docker_api1, docker_bin, "kill")
+            assert kill_res.returncode == 0, kill_res.stderr
+            first_ok = await submit_task
+            assert first_ok.status_code == 200
+
+            # Act 2: retry exact same batch after failover to api-2 -> idempotent duplicates
+            retry_resp = await client.post("/events/batch", json={"events": batch})
+            assert retry_resp.status_code == 200
+            retry_body = retry_resp.json()
+            assert retry_body["accepted"] == 0
+            assert retry_body["duplicates"] == len(batch)
+
+            # Act 3: verify store total and rebuild checksum parity
+            store_totals = (await client.get(f"/stores/{store_id}/totals")).json()["totals"]
+            assert len(store_totals) == 1
+            assert store_totals[0]["net_total_minor"] == expected_total
+
+            totals_before = (await client.get("/totals/checksum")).json()
+            reb = await client.post(
+                "/admin/rebuild", json={"use_snapshots": False}, headers=headers, timeout=120.0
             )
-
-        submit_task = asyncio.create_task(submit_with_retry())
-        kill_res = await asyncio.to_thread(kill_api1)
-        assert kill_res.returncode == 0, kill_res.stderr
-        first_ok = await submit_task
-        assert first_ok.status_code == 200
-
-        # Act 2: retry exact same batch after failover to api-2 -> idempotent duplicates
-        retry_resp = await client.post("/events/batch", json={"events": batch})
-        assert retry_resp.status_code == 200
-        retry_body = retry_resp.json()
-        assert retry_body["accepted"] == 0
-        assert retry_body["duplicates"] == len(batch)
-
-        # Act 3: verify store total and rebuild checksum parity
-        store_totals = (await client.get(f"/stores/{store_id}/totals")).json()["totals"]
-        assert len(store_totals) == 1
-        assert store_totals[0]["net_total_minor"] == expected_total
-
-        totals_before = (await client.get("/totals/checksum")).json()
-        reb = await client.post(
-            "/admin/rebuild", json={"use_snapshots": False}, headers=headers, timeout=120.0
-        )
-        assert reb.status_code == 200
-        reb_body = reb.json()
-        assert reb_body["totals_sha256"] == totals_before["totals_sha256"]
-        assert reb_body["aggregate_sha256"]
+            assert reb.status_code == 200
+            reb_body = reb.json()
+            assert reb_body["totals_sha256"] == totals_before["totals_sha256"]
+            assert reb_body["aggregate_sha256"]
+        finally:
+            start_res = await asyncio.to_thread(_run_docker_api1, docker_bin, "start")
+            assert start_res.returncode == 0, start_res.stderr
+            await _wait_for_api1_healthy(client)
