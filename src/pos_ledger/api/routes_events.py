@@ -25,9 +25,16 @@ async def ingest_events_batch(body: EventBatchIn, request: Request) -> BatchInge
             business_day=(
                 item.business_day
                 if item.business_day is not None
-                else business_day_for_timestamp(item.occurred_at, settings.day_close_hour_local)
+                else business_day_for_timestamp(
+                    item.occurred_at,
+                    settings.day_close_hour_local,
+                    settings.store_timezone,
+                )
             ),
             payload=item.payload,
+            schema_version=item.schema_version,
+            batch_id=body.batch_id,
+            terminal_seq=item.terminal_seq,
         )
         for item in body.events
     ]
@@ -35,6 +42,8 @@ async def ingest_events_batch(body: EventBatchIn, request: Request) -> BatchInge
     return BatchIngestOut(
         accepted=res.accepted,
         duplicates=res.duplicates,
+        quarantined=res.quarantined,
+        deferred_quarantined=res.deferred_quarantined,
         max_ingest_seq=res.max_ingest_seq,
     )
 

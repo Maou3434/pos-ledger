@@ -1,6 +1,6 @@
 """Gift card provisioning, escrow leases, offline policy, and online redemption endpoints."""
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Query, Request, status
 
 from pos_ledger.api.deps import get_repo
 from pos_ledger.api.schemas import (
@@ -43,10 +43,14 @@ async def create_gift_card(body: GiftCardCreateIn, request: Request) -> GiftCard
 
 
 @router.get("/gift-cards/overspends", response_model=list[GiftCardOverspendOut])
-async def list_gift_card_overspends(request: Request) -> list[GiftCardOverspendOut]:
-    """List all recorded offline gift-card overspend incidents."""
+async def list_gift_card_overspends(
+    request: Request,
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> list[GiftCardOverspendOut]:
+    """List paginated recorded offline gift-card overspend incidents."""
     repo = get_repo(request)
-    rows = await repo.list_overspends()
+    rows = await repo.list_overspends(limit=limit, offset=offset)
     return [
         GiftCardOverspendOut(
             card_id=o.card_id,
@@ -92,6 +96,8 @@ async def get_gift_card_offline_policy(
         leased_remaining_minor=pol.leased_remaining_minor,
         fallback_cap_minor=pol.fallback_cap_minor,
         max_offline_overspend_minor=pol.max_offline_overspend_minor,
+        lease_id=pol.lease_id,
+        auth_epoch=pol.auth_epoch,
     )
 
 
@@ -108,6 +114,7 @@ async def redeem_gift_card_online(
             store_id=body.store_id,
             terminal_id=body.terminal_id,
             amount_minor=body.amount_minor,
+            occurred_at=body.occurred_at,
         )
     )
     return _to_card_out(card)

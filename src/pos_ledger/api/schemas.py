@@ -21,6 +21,13 @@ def _reject_floats(value: Any) -> None:
             _reject_floats(item)
 
 
+def _require_aware_datetime(value: datetime, field_name: str = "occurred_at") -> datetime:
+    """Reject naive datetimes lacking timezone offset information."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware")
+    return value
+
+
 class EventIn(BaseModel):
     """Single POS event submitted inside a terminal batch upload."""
 
@@ -31,6 +38,14 @@ class EventIn(BaseModel):
     occurred_at: datetime
     business_day: date | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+    schema_version: StrictInt = Field(default=1, ge=1)
+    terminal_seq: StrictInt | None = Field(default=None, ge=0)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_aware_occurred_at(cls, value: datetime) -> datetime:
+        """Reject naive occurred_at timestamps even when business_day is supplied."""
+        return _require_aware_datetime(value, "occurred_at")
 
     @field_validator("payload")
     @classmethod
@@ -43,6 +58,7 @@ class EventIn(BaseModel):
 class EventBatchIn(BaseModel):
     """Batch upload payload from a store/terminal."""
 
+    batch_id: UUID | None = None
     events: list[EventIn] = Field(max_length=5000)
 
 
@@ -51,7 +67,18 @@ class BatchIngestOut(BaseModel):
 
     accepted: int
     duplicates: int
+    quarantined: int = 0
+    deferred_quarantined: int = 0
     max_ingest_seq: int
+
+
+class BatchRollbackErrorOut(BaseModel):
+    """Structured batch rollback error contract for atomic /events/batch failures."""
+
+    detail: str
+    error_code: str
+    event_id: UUID | None = None
+    batch_rolled_back: bool = True
 
 
 class DayCloseIn(BaseModel):
@@ -134,6 +161,15 @@ class GiftCardOnlineRedeemIn(BaseModel):
     store_id: str = Field(min_length=1, max_length=64)
     terminal_id: str = Field(min_length=1, max_length=64)
     amount_minor: StrictInt = Field(gt=0)
+    occurred_at: datetime | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_optional_aware_occurred_at(cls, value: datetime | None) -> datetime | None:
+        """Reject naive occurred_at timestamps when explicitly provided."""
+        if value is not None:
+            return _require_aware_datetime(value, "occurred_at")
+        return None
 
 
 class GiftCardOut(BaseModel):
@@ -157,6 +193,8 @@ class OfflinePolicyOut(BaseModel):
     leased_remaining_minor: int
     fallback_cap_minor: int
     max_offline_overspend_minor: int
+    lease_id: UUID | None = None
+    auth_epoch: int = 0
 
 
 class GiftCardOverspendOut(BaseModel):
@@ -192,12 +230,29 @@ class LoyaltyAccountOut(BaseModel):
     negative_events: list[LoyaltyNegativeEventOut]
 
 
+class QuarantinedEventOut(BaseModel):
+    """Non-mutating audit record for a quarantined reconciliation event."""
+
+    quarantine_id: UUID
+    event_id: UUID
+    event_type: str
+    store_id: str
+    entity_id: str
+    reason_code: str
+    detail: str
+    amount_minor: int
+    detected_at: datetime
+    resolved: bool
+
+
 class SnapshotOut(BaseModel):
     """Projection snapshot creation response."""
 
     snapshot_seq: int
     totals_sha256: str
     blob_bytes: int
+    aggregate_sha256: str = ""
+    projection_hashes: dict[str, str] = Field(default_factory=dict)
 
 
 class RebuildIn(BaseModel):
@@ -214,3 +269,20 @@ class RebuildOut(BaseModel):
     target_seq: int
     elapsed_ms: float
     totals_sha256: str
+    aggregate_sha256: str = ""
+    projection_hashes: dict[str, str] = Field(default_factory=dict)
+
+
+class SchedulerStateIn(BaseModel):
+    """Update request for durable scheduler checkpoint state."""
+
+    job_name: str = Field(default="daily_close", min_length=1, max_length=64)
+    last_closed_day: date | None = None
+
+
+class SchedulerStateOut(BaseModel):
+    """Durable scheduler checkpoint response."""
+
+    job_name: str
+    last_closed_day: date | None = None
+    updated_at: datetime | None = None
