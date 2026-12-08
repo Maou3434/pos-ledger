@@ -1,0 +1,46 @@
+name: Python CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-quality:
+    name: Lint, Typecheck, Test & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Check formatting (Ruff)
+        run: uv run ruff format --check .
+
+      - name: Run linter (Ruff)
+        run: uv run ruff check .
+
+      - name: Run strict typechecker (Mypy)
+        run: uv run mypy src tests
+
+      - name: Run tests & enforce >=80% coverage
+        run: uv run pytest
+
+      - name: Check cyclomatic complexity (Lizard)
+        run: uv run lizard -C 10 -L 60 -a 5 src/
+
+      - name: Audit dependencies (pip-audit)
+        run: uv run pip-audit

@@ -1,0 +1,46 @@
+name: DevOps CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  shell-and-docker-quality:
+    name: ShellCheck, Hadolint & Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ShellCheck on shell scripts
+        uses: ludeeus/action-shellcheck@v2.0.0
+        with:
+          scandir: "."
+
+      - name: Lint Dockerfiles (Hadolint)
+        run: |
+          dockerfiles=$(find . -maxdepth 4 \( -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.dockerfile' \) -not -path './.git/*')
+          if [ -z "$dockerfiles" ]; then
+            echo "No Dockerfiles found."
+            exit 0
+          fi
+          for df in $dockerfiles; do
+            echo "Linting $df"
+            docker run --rm -i hadolint/hadolint:v2.12.0 < "$df"
+          done
+
+      - name: Validate Docker Compose files
+        run: |
+          compose_files=$(find . -maxdepth 3 \( -name 'docker-compose*.yml' -o -name 'compose*.yml' \) -not -path './.git/*')
+          if [ -z "$compose_files" ]; then
+            echo "No Compose files found."
+            exit 0
+          fi
+          for cf in $compose_files; do
+            echo "Validating $cf"
+            docker compose -f "$cf" config -q
+          done
