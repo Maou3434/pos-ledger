@@ -855,6 +855,34 @@ async def _apply_online_loyalty_burn(
     )
 
 
+async def _record_pg_loyalty_negative(
+    conn: AsyncConnection[Any],
+    event: LedgerEvent,
+    config: LedgerConfig,
+    account_id: str,
+    bal: int,
+) -> None:
+    """Freeze loyalty burning, propagate sticky fraud_flagged, and log negative audit row."""
+    flagged = bal < config.loyalty_negative_grace_floor
+    flag_cur = await conn.execute(
+        "UPDATE loyalty_accounts SET burn_frozen = TRUE, "
+        "fraud_flagged = fraud_flagged OR %s WHERE account_id = %s "
+        "RETURNING fraud_flagged",
+        (flagged, account_id),
+    )
+    flag_row = await flag_cur.fetchone()
+    sticky_flagged = bool(flag_row[0]) if flag_row is not None else flagged
+    await conn.execute(
+        """
+        INSERT INTO loyalty_negative_events
+            (account_id, store_id, event_id, resulting_balance, fraud_flagged, occurred_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (event_id) DO NOTHING
+        """,
+        (account_id, event.store_id, event.event_id, bal, sticky_flagged, event.occurred_at),
+    )
+
+
 async def project_loyalty(
     conn: AsyncConnection[Any],
     event: LedgerEvent,
@@ -890,21 +918,4 @@ async def project_loyalty(
             (account_id,),
         )
     elif event.event_type == EventType.LOYALTY_BURN and bal < 0:
-        flagged = bal < config.loyalty_negative_grace_floor
-        flag_cur = await conn.execute(
-            "UPDATE loyalty_accounts SET burn_frozen = TRUE, "
-            "fraud_flagged = fraud_flagged OR %s WHERE account_id = %s "
-            "RETURNING fraud_flagged",
-            (flagged, account_id),
-        )
-        flag_row = await flag_cur.fetchone()
-        sticky_flagged = bool(flag_row[0]) if flag_row is not None else flagged
-        await conn.execute(
-            """
-            INSERT INTO loyalty_negative_events
-                (account_id, store_id, event_id, resulting_balance, fraud_flagged, occurred_at)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (event_id) DO NOTHING
-            """,
-            (account_id, event.store_id, event.event_id, bal, sticky_flagged, event.occurred_at),
-        )
+        await _record_pg_loyalty_negative(conn, event, config, account_id, bal)
