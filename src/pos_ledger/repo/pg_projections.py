@@ -891,11 +891,14 @@ async def project_loyalty(
         )
     elif event.event_type == EventType.LOYALTY_BURN and bal < 0:
         flagged = bal < config.loyalty_negative_grace_floor
-        await conn.execute(
+        flag_cur = await conn.execute(
             "UPDATE loyalty_accounts SET burn_frozen = TRUE, "
-            "fraud_flagged = fraud_flagged OR %s WHERE account_id = %s",
+            "fraud_flagged = fraud_flagged OR %s WHERE account_id = %s "
+            "RETURNING fraud_flagged",
             (flagged, account_id),
         )
+        flag_row = await flag_cur.fetchone()
+        sticky_flagged = bool(flag_row[0]) if flag_row is not None else flagged
         await conn.execute(
             """
             INSERT INTO loyalty_negative_events
@@ -903,5 +906,5 @@ async def project_loyalty(
             VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (event_id) DO NOTHING
             """,
-            (account_id, event.store_id, event.event_id, bal, flagged, event.occurred_at),
+            (account_id, event.store_id, event.event_id, bal, sticky_flagged, event.occurred_at),
         )

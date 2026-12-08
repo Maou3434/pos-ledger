@@ -513,7 +513,7 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
             [],  # insert gift_card_overspends
             [(50, True)],  # loy_online_fail -> burn_frozen=True
             [(-600,)],  # project_loyalty -> upsert returning -600
-            [],  # update burn_frozen + fraud_flagged
+            [(True,)],  # update burn_frozen + fraud_flagged RETURNING fraud_flagged
             [],  # insert loyalty_negative_events
         ]
     )
@@ -536,6 +536,7 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
     assert any(
         QuarantineReason.GC_UNKNOWN_CARD in str(p) for _, p in raw_conn.calls if p is not None
     )
+    assert any("RETURNING fraud_flagged" in s for s, _ in raw_conn.calls)
 
     # Snapshot + Rebuild (11 tables, excluding scheduler_checkpoints, returning ProjectionChecksums)
     state = LedgerState(max_ingest_seq=1)

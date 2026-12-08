@@ -688,7 +688,8 @@ class _SimConnection:
             acc = self._db.loyalty_accounts[params[1]]
             acc.burn_frozen = True
             acc.fraud_flagged = acc.fraud_flagged or bool(params[0])
-            return True, _SimCursor(self._db)
+            rows = [(acc.fraud_flagged,)] if "RETURNING fraud_flagged" in s else []
+            return True, _SimCursor(self._db, rows)
         if s.startswith("SELECT account_id, earned_total, burned_total, balance"):
             accs = (
                 [self._db.loyalty_accounts[params[0]]]
@@ -1348,3 +1349,62 @@ async def test_differential_parity_day_close_online_redeem_and_checkpoints() -> 
     assert mem_cp.last_closed_day == bday
     assert pg_cp is not None
     assert pg_cp.last_closed_day == bday
+
+
+async def test_differential_parity_sticky_loyalty_fraud_flagged() -> None:
+    # Arrange: exact Gate 2 reproducer for sticky fraud_flagged in loyalty_negative_events
+    cfg = LedgerConfig(loyalty_negative_grace_floor=-500)
+    oracle = LedgerState()
+    mem = InMemoryLedgerRepository(cfg)
+    sim_pool = _SimPool()
+    pg = PostgresLedgerRepository(cast(AsyncConnectionPool, sim_pool), cfg)
+    bday = date(2026, 12, 8)
+    ts = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+    events = [
+        LedgerEvent(
+            uuid4(),
+            EventType.LOYALTY_BURN,
+            "S-1",
+            "T-1",
+            ts,
+            bday,
+            {"account_id": "A1", "points": 600},
+        ),
+        LedgerEvent(
+            uuid4(),
+            EventType.LOYALTY_EARN,
+            "S-1",
+            "T-1",
+            ts + timedelta(minutes=1),
+            bday,
+            {"account_id": "A1", "points": 300},
+        ),
+        LedgerEvent(
+            uuid4(),
+            EventType.LOYALTY_BURN,
+            "S-1",
+            "T-1",
+            ts + timedelta(minutes=2),
+            bday,
+            {"account_id": "A1", "points": 100},
+        ),
+    ]
+
+    # Act
+    _apply_oracle_with_seq(oracle, events, cfg)
+    await mem.ingest_batch(events)
+    await pg.ingest_batch(events)
+
+    # Assert: live state + loyalty_negative_events + checksums + rebuild parity
+    pg_state = await _load_pg_state(sim_pool)
+    chk = _assert_full_state_parity(oracle, mem._state, pg_state)
+    _, pg_negs = await pg.get_loyalty_account("A1")
+    assert [n.fraud_flagged for n in pg_negs] == [True, True]
+
+    reb_mem = await mem.rebuild(use_snapshots=False)
+    reb_pg = await pg.rebuild(use_snapshots=False)
+    assert reb_mem.projection_hashes["loyalty_sha256"] == chk.loyalty_sha256
+    assert reb_pg.projection_hashes["loyalty_sha256"] == chk.loyalty_sha256
+    assert reb_mem.aggregate_sha256 == chk.aggregate_sha256
+    assert reb_pg.aggregate_sha256 == chk.aggregate_sha256
