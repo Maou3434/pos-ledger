@@ -1,6 +1,7 @@
 """Pure commutative PN-Counter loyalty rules and negative-balance policy."""
 
 from pos_ledger.domain.models import (
+    InsufficientFundsError,
     InvalidEventError,
     LedgerEvent,
     LedgerState,
@@ -29,6 +30,14 @@ def _parse_loyalty_payload(event: LedgerEvent) -> tuple[str, int]:
     return account_id.strip(), points
 
 
+def _parse_burn_mode(event: LedgerEvent) -> str:
+    """Validate and normalize loyalty_burn mode ('online' or 'offline')."""
+    raw_mode = event.payload.get("mode", "offline")
+    if not isinstance(raw_mode, str) or raw_mode.lower() not in ("online", "offline"):
+        raise InvalidEventError(f"Invalid loyalty_burn mode: {raw_mode!r}")
+    return raw_mode.lower()
+
+
 def apply_loyalty_earn(state: LedgerState, event: LedgerEvent) -> LoyaltyAccount:
     """Apply a commutative earn delta and unfreeze burning once debt is repaid."""
     account_id, points = _parse_loyalty_payload(event)
@@ -45,8 +54,19 @@ def apply_loyalty_burn(
     event: LedgerEvent,
     grace_floor: int = -500,
 ) -> LoyaltyNegativeEvent | None:
-    """Apply a commutative burn delta and enforce negative-balance debt/freeze policy."""
+    """Apply an online (strict) or offline (commutative PN-Counter) burn delta."""
     account_id, points = _parse_loyalty_payload(event)
+    mode = _parse_burn_mode(event)
+    if mode == "online":
+        account = state.loyalty_accounts.get(account_id)
+        if account is None or account.burn_frozen or account.balance < points:
+            raise InsufficientFundsError(
+                f"Online loyalty burn rejected for {account_id}: insufficient or frozen balance"
+            )
+        account.burned_total += points
+        account.balance = account.earned_total - account.burned_total
+        return None
+
     account = _ensure_loyalty_account(state, account_id)
     account.burned_total += points
     account.balance = account.earned_total - account.burned_total
