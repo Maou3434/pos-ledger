@@ -3,15 +3,20 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pos_ledger.domain.models import (
     DayAdjustment,
+    EventType,
     InvalidEventError,
     LedgerEvent,
     LedgerState,
     ParkedReturn,
+    QuarantinedEvent,
+    QuarantineReason,
     SaleRecord,
     StoreDayTotal,
+    deterministic_quarantine_id,
 )
 
 
@@ -26,11 +31,36 @@ class _DeltaPosting:
     amount_minor: int
 
 
-def business_day_for_timestamp(occurred_at: datetime, close_hour: int = 2) -> date:
-    """Map a local/UTC timestamp to its POS business day given the 02:00 cutoff."""
-    if occurred_at.hour < close_hour:
-        return (occurred_at - timedelta(days=1)).date()
-    return occurred_at.date()
+@dataclass(frozen=True, slots=True)
+class _ReturnQuarantine:
+    """Descriptor for quarantining an invalid immediate or parked return."""
+
+    event_id: UUID
+    store_id: str
+    entity_id: str
+    reason: QuarantineReason
+    detail: str
+    amount_minor: int
+    detected_at: datetime
+
+
+def business_day_for_timestamp(
+    occurred_at: datetime,
+    close_hour: int = 2,
+    store_timezone: str = "UTC",
+) -> date:
+    """Map a timezone-aware timestamp to its POS business day in store_timezone."""
+    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
+        raise InvalidEventError("occurred_at must be timezone-aware")
+    try:
+        tz = ZoneInfo(store_timezone)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise InvalidEventError(f"Invalid store_timezone: {store_timezone!r}") from exc
+
+    local_dt = occurred_at.astimezone(tz)
+    if local_dt.hour < close_hour:
+        return (local_dt - timedelta(days=1)).date()
+    return local_dt.date()
 
 
 def ensure_store_day(state: LedgerState, store_id: str, business_day: date) -> StoreDayTotal:
@@ -111,26 +141,79 @@ def _parse_uuid(event: LedgerEvent, field: str) -> UUID:
     raise InvalidEventError(f"Missing UUID field {field}")
 
 
-def _resolve_parked_returns(state: LedgerState, sale: SaleRecord) -> None:
-    """Apply or void any orphan returns waiting on sale.sale_id."""
+def _record_return_quarantine(state: LedgerState, spec: _ReturnQuarantine) -> None:
+    """Record a quarantined return event without mutating any financial totals."""
+    state.quarantined_events[spec.event_id] = QuarantinedEvent(
+        quarantine_id=deterministic_quarantine_id(spec.event_id),
+        event_id=spec.event_id,
+        event_type=str(EventType.RETURN),
+        store_id=spec.store_id,
+        entity_id=spec.entity_id,
+        reason_code=str(spec.reason),
+        detail=spec.detail,
+        amount_minor=spec.amount_minor,
+        detected_at=spec.detected_at,
+        resolved=False,
+    )
+
+
+def _resolve_parked_returns(
+    state: LedgerState,
+    sale: SaleRecord,
+    trigger_occurred_at: datetime,
+) -> None:
+    """Apply, or quarantine, any orphan returns waiting on sale.sale_id."""
     matching = sorted(
         (p for p in state.parked_returns.values() if p.sale_id == sale.sale_id and not p.resolved),
         key=lambda p: p.return_id,
     )
     for parked in matching:
         parked.resolved = True
-        if not sale.is_voided:
-            sale.returned_minor += parked.amount_minor
-            _book_delta(
+        if sale.is_voided:
+            _record_return_quarantine(
                 state,
-                _DeltaPosting(
+                _ReturnQuarantine(
+                    event_id=parked.return_id,
                     store_id=parked.store_id,
-                    target_day=parked.business_day,
-                    source_event_id=parked.return_id,
-                    kind="return",
+                    entity_id=str(sale.sale_id),
+                    reason=QuarantineReason.RETURN_ON_VOIDED_SALE,
+                    detail=f"Parked return {parked.return_id} targets voided sale {sale.sale_id}",
                     amount_minor=parked.amount_minor,
+                    detected_at=trigger_occurred_at,
                 ),
             )
+            continue
+
+        remaining = (sale.amount_minor or 0) - sale.returned_minor
+        if parked.amount_minor > remaining:
+            _record_return_quarantine(
+                state,
+                _ReturnQuarantine(
+                    event_id=parked.return_id,
+                    store_id=parked.store_id,
+                    entity_id=str(sale.sale_id),
+                    reason=QuarantineReason.RETURN_EXCEEDS_SALE,
+                    detail=(
+                        f"Parked return {parked.amount_minor} exceeds remaining "
+                        f"refundable {remaining} on sale {sale.sale_id}"
+                    ),
+                    amount_minor=parked.amount_minor,
+                    detected_at=trigger_occurred_at,
+                ),
+            )
+            continue
+
+        sale.returned_minor += parked.amount_minor
+        _book_delta(
+            state,
+            _DeltaPosting(
+                store_id=parked.store_id,
+                target_day=parked.business_day,
+                source_event_id=parked.return_id,
+                kind="return",
+                amount_minor=parked.amount_minor,
+            ),
+        )
 
 
 def apply_sale(state: LedgerState, event: LedgerEvent) -> None:
@@ -148,7 +231,7 @@ def apply_sale(state: LedgerState, event: LedgerEvent) -> None:
         if not day_total.is_closed:
             day_total.gross_sales_minor += amount_minor
             day_total.voids_minor += amount_minor
-        _resolve_parked_returns(state, existing)
+        _resolve_parked_returns(state, existing, event.occurred_at)
         return
 
     sale = SaleRecord(
@@ -169,16 +252,59 @@ def apply_sale(state: LedgerState, event: LedgerEvent) -> None:
             amount_minor=amount_minor,
         ),
     )
-    _resolve_parked_returns(state, sale)
+    _resolve_parked_returns(state, sale, event.occurred_at)
+
+
+def _quarantine_seen_sale_return(
+    state: LedgerState,
+    sale: SaleRecord,
+    event: LedgerEvent,
+    amount_minor: int,
+) -> bool:
+    """Quarantine invalid immediate return against a voided or over-returned sale."""
+    if sale.is_voided:
+        _record_return_quarantine(
+            state,
+            _ReturnQuarantine(
+                event_id=event.event_id,
+                store_id=event.store_id,
+                entity_id=str(sale.sale_id),
+                reason=QuarantineReason.RETURN_ON_VOIDED_SALE,
+                detail=f"Return {event.event_id} targets voided sale {sale.sale_id}",
+                amount_minor=amount_minor,
+                detected_at=event.occurred_at,
+            ),
+        )
+        return True
+
+    sale_amount = sale.amount_minor or 0
+    if sale.returned_minor + amount_minor > sale_amount:
+        _record_return_quarantine(
+            state,
+            _ReturnQuarantine(
+                event_id=event.event_id,
+                store_id=event.store_id,
+                entity_id=str(sale.sale_id),
+                reason=QuarantineReason.RETURN_EXCEEDS_SALE,
+                detail=(
+                    f"Return {amount_minor} exceeds remaining refundable "
+                    f"{sale_amount - sale.returned_minor} on sale {sale.sale_id}"
+                ),
+                amount_minor=amount_minor,
+                detected_at=event.occurred_at,
+            ),
+        )
+        return True
+    return False
 
 
 def apply_return(state: LedgerState, event: LedgerEvent) -> None:
-    """Apply a return event, or park it if the referenced sale has not arrived yet."""
+    """Apply a return event, park it if unseen, or quarantine invalid/excess returns."""
     sale_id = _parse_uuid(event, "sale_id")
     amount_minor = _parse_positive_amount(event)
     sale = state.sales_index.get(sale_id)
 
-    if sale is None or not sale.is_seen:
+    if sale is None or (not sale.is_seen and not sale.is_voided):
         state.parked_returns[event.event_id] = ParkedReturn(
             return_id=event.event_id,
             sale_id=sale_id,
@@ -188,7 +314,7 @@ def apply_return(state: LedgerState, event: LedgerEvent) -> None:
         )
         return
 
-    if sale.is_voided:
+    if _quarantine_seen_sale_return(state, sale, event, amount_minor):
         return
 
     sale.returned_minor += amount_minor
@@ -210,19 +336,22 @@ def apply_void(state: LedgerState, event: LedgerEvent) -> None:
     sale = state.sales_index.get(sale_id)
 
     if sale is None:
-        state.sales_index[sale_id] = SaleRecord(
+        sale = SaleRecord(
             sale_id=sale_id,
             store_id=event.store_id,
             business_day=event.business_day,
             is_seen=False,
             is_voided=True,
         )
+        state.sales_index[sale_id] = sale
+        _resolve_parked_returns(state, sale, event.occurred_at)
         return
 
     if sale.is_voided:
         return
 
     sale.is_voided = True
+    _resolve_parked_returns(state, sale, event.occurred_at)
     if not sale.is_seen or sale.amount_minor is None:
         return
 
