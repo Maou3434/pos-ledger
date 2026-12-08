@@ -3,6 +3,9 @@ services:
     image: postgres:16-alpine
     container_name: pos-ledger-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-pos_ledger}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pos_ledger_dev}
@@ -23,6 +26,9 @@ services:
       dockerfile: Dockerfile
     container_name: pos-ledger-api-1
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
     environment:
       REPLICA_ID: api-1
       DATABASE_URL: ${DATABASE_URL:-postgresql://pos_ledger:pos_ledger_dev@postgres:5432/pos_ledger}
@@ -32,6 +38,8 @@ services:
       LOYALTY_NEGATIVE_GRACE_FLOOR: ${LOYALTY_NEGATIVE_GRACE_FLOOR:--500}
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
       SNAPSHOT_INTERVAL_EVENTS: ${SNAPSHOT_INTERVAL_EVENTS:-100000}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,6 +50,9 @@ services:
       dockerfile: Dockerfile
     container_name: pos-ledger-api-2
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
     environment:
       REPLICA_ID: api-2
       DATABASE_URL: ${DATABASE_URL:-postgresql://pos_ledger:pos_ledger_dev@postgres:5432/pos_ledger}
@@ -51,6 +62,8 @@ services:
       LOYALTY_NEGATIVE_GRACE_FLOOR: ${LOYALTY_NEGATIVE_GRACE_FLOOR:--500}
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
       SNAPSHOT_INTERVAL_EVENTS: ${SNAPSHOT_INTERVAL_EVENTS:-100000}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,6 +72,9 @@ services:
     image: nginx:1.27-alpine
     container_name: pos-ledger-nginx
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
     ports:
       - "127.0.0.1:${NGINX_PORT:-8080}:80"
     volumes:
@@ -75,10 +91,15 @@ services:
       dockerfile: Dockerfile
     container_name: pos-ledger-scheduler
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
     command: ["python", "-m", "pos_ledger.scheduler"]
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://pos_ledger:pos_ledger_dev@postgres:5432/pos_ledger}
       DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-UTC}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
       SCHEDULER_TARGET_URL: http://nginx:80
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}
     depends_on:
