@@ -43,7 +43,7 @@ from pos_ledger.domain.projector import apply_events
 from pos_ledger.repo.memory import InMemoryLedgerRepository
 from pos_ledger.repo.pg_rebuild import _load_state_from_tables
 from pos_ledger.repo.postgres_repo import PostgresLedgerRepository
-from pos_ledger.repo.protocol import OnlineRedeemRequest
+from pos_ledger.repo.protocol import OnlineRedeemRequest, TotalsQuery
 
 
 @dataclass
@@ -326,6 +326,34 @@ class _SimConnection:
             return True, _SimCursor(self._db, [(params[0], params[1], now)])
         return False, _SimCursor(self._db)
 
+    def _select_totals_rows(self, params: Any) -> list[tuple[Any, ...]]:
+        items = sorted(
+            self._db.store_daily_totals.values(), key=lambda x: (x.store_id, x.business_day)
+        )
+        if params is not None:
+            store_f, after_store, after_day = params[0], params[2], params[4]
+            lim, off = int(params[5]), int(params[6])
+            items = [
+                t
+                for t in items
+                if (store_f is None or t.store_id == store_f)
+                and (after_store is None or (t.store_id, t.business_day) > (after_store, after_day))
+            ][off : off + lim]
+        return [
+            (
+                t.store_id,
+                t.business_day,
+                t.gross_sales_minor,
+                t.returns_minor,
+                t.voids_minor,
+                t.adjustments_minor,
+                t.net_total_minor,
+                t.is_closed,
+                t.closed_at_seq,
+            )
+            for t in items
+        ]
+
     def _exec_totals(self, s: str, params: Any) -> tuple[bool, _SimCursor]:
         if s.startswith("INSERT INTO store_daily_totals (store_id, business_day) VALUES"):
             self._db.store_daily_totals.setdefault(
@@ -371,23 +399,7 @@ class _SimConnection:
                 t.closed_at_seq = params[2]
             return True, _SimCursor(self._db)
         if s.startswith("SELECT store_id, business_day, gross_sales_minor"):
-            rows = [
-                (
-                    t.store_id,
-                    t.business_day,
-                    t.gross_sales_minor,
-                    t.returns_minor,
-                    t.voids_minor,
-                    t.adjustments_minor,
-                    t.net_total_minor,
-                    t.is_closed,
-                    t.closed_at_seq,
-                )
-                for t in sorted(
-                    self._db.store_daily_totals.values(), key=lambda x: (x.store_id, x.business_day)
-                )
-            ]
-            return True, _SimCursor(self._db, rows)
+            return True, _SimCursor(self._db, self._select_totals_rows(params))
         return False, _SimCursor(self._db)
 
     def _exec_adjustments(self, s: str, params: Any) -> tuple[bool, _SimCursor]:
@@ -1285,8 +1297,10 @@ async def test_differential_parity_shuffled_permutations_and_rollbacks() -> None
     await pg.ingest_batch(shuffled)
 
     chk = _assert_full_state_parity(oracle, mem._state, await _load_pg_state(sim_pool))
-    totals, _ = await mem.list_totals("S-1")
-    assert totals[0].net_total_minor == 0
+    totals_page = await mem.list_totals(TotalsQuery(store_id="S-1"))
+    pg_totals_page = await pg.list_totals(TotalsQuery(store_id="S-1"))
+    assert totals_page == pg_totals_page
+    assert totals_page.totals[0].net_total_minor == 0
     assert len(chk.aggregate_sha256) == 64
 
     # Act: verify full transaction rollback parity on errors
@@ -1324,8 +1338,11 @@ async def test_differential_parity_shuffled_permutations_and_rollbacks() -> None
             await repo.grant_lease("GC-RB", "S-1", 600)
 
     # Assert: neither failed batch nor failed online ops mutated store totals or gift card
-    assert (await mem.list_totals())[1] == chk.store_totals_sha256
-    assert (await pg.list_totals())[1] == chk.store_totals_sha256
+    assert await mem.get_totals_checksum() == chk.store_totals_sha256
+    assert await pg.get_totals_checksum() == chk.store_totals_sha256
+    assert (await mem.list_totals(TotalsQuery(limit=1, include_checksum=True))) == (
+        await pg.list_totals(TotalsQuery(limit=1, include_checksum=True))
+    )
     assert (await mem.get_gift_card("GC-RB")).balance_minor == 500
     assert (await pg.get_gift_card("GC-RB")).balance_minor == 500
 
@@ -1429,3 +1446,43 @@ async def test_differential_parity_sticky_loyalty_fraud_flagged() -> None:
     assert reb_pg.projection_hashes["loyalty_sha256"] == chk.loyalty_sha256
     assert reb_mem.aggregate_sha256 == chk.aggregate_sha256
     assert reb_pg.aggregate_sha256 == chk.aggregate_sha256
+
+
+async def test_differential_parity_totals_cursor_and_offset_pagination() -> None:
+    # Arrange: 4 store-days across S-1 and S-2
+    cfg = LedgerConfig()
+    mem = InMemoryLedgerRepository(cfg)
+    sim_pool = _SimPool()
+    pg = PostgresLedgerRepository(cast(AsyncConnectionPool, sim_pool), cfg)
+    d1 = date(2026, 12, 7)
+    d2 = date(2026, 12, 8)
+    ts = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    events = [
+        LedgerEvent(uuid4(), EventType.SALE, sid, "T-1", ts, d, {"amount_minor": amt})
+        for sid, d, amt in (("S-1", d1, 100), ("S-1", d2, 200), ("S-2", d1, 300), ("S-2", d2, 400))
+    ]
+    await mem.ingest_batch(events)
+    await pg.ingest_batch(events)
+
+    # Act & Assert: keyset cursor walk across pages matches identically
+    mem_rows: list[str] = []
+    pg_rows: list[str] = []
+    cursor: str | None = None
+    while True:
+        mp = await mem.list_totals(TotalsQuery(limit=2, cursor=cursor))
+        pp = await pg.list_totals(TotalsQuery(limit=2, cursor=cursor))
+        assert mp == pp
+        mem_rows.extend(f"{t.store_id}:{t.business_day}" for t in mp.totals)
+        pg_rows.extend(f"{t.store_id}:{t.business_day}" for t in pp.totals)
+        if mp.next_cursor is None:
+            break
+        cursor = mp.next_cursor
+    assert (
+        mem_rows
+        == pg_rows
+        == ["S-1:2026-12-07", "S-1:2026-12-08", "S-2:2026-12-07", "S-2:2026-12-08"]
+    )
+    assert await mem.list_totals(TotalsQuery(store_id="S-2", limit=1, offset=1)) == (
+        await pg.list_totals(TotalsQuery(store_id="S-2", limit=1, offset=1))
+    )
+    assert await mem.get_totals_checksum() == await pg.get_totals_checksum()

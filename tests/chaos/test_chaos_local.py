@@ -29,7 +29,7 @@ from pos_ledger.repo.pg_ingest import ingest_batch_pg
 from pos_ledger.repo.pg_locks import LOCK_NS_REBUILD
 from pos_ledger.repo.pg_projections import _book_delta_safe, _find_next_open_day
 from pos_ledger.repo.postgres_repo import PostgresLedgerRepository
-from pos_ledger.repo.protocol import BatchIngestResult
+from pos_ledger.repo.protocol import BatchIngestResult, TotalsQuery
 
 _TS = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 _TS_ISO = _TS.isoformat()
@@ -894,7 +894,7 @@ async def test_chaos_simulated_kill_mid_transaction_rolls_back_completely() -> N
     # Act & Assert 2: valid ev1 followed by bad_ev -> full rollback (0 events, 0 totals)
     with pytest.raises(Exception, match="positive"):
         await mem_repo.ingest_batch([ev1, bad_ev])
-    totals, _ = await mem_repo.list_totals()
+    totals = (await mem_repo.list_totals()).totals
     assert totals == []
     assert (await mem_repo.ingest_batch([])).max_ingest_seq == 0
 
@@ -989,7 +989,7 @@ async def test_chaos_concurrent_rebuild_during_active_batch_ingestion() -> None:
         assert rebuild_mid["aggregate_sha256"]
 
         # Final post-quiescent rebuild must match live state and preserve all 12 events
-        totals_out = (await client.get("/stores/S-REB-LIVE/totals")).json()
+        totals_out = (await client.get("/stores/S-REB-LIVE/totals?include_checksum=true")).json()
         final_reb = (await client.post("/admin/rebuild", json={"use_snapshots": False})).json()
         snap_out = (await client.post("/admin/snapshot")).json()
 
@@ -997,7 +997,9 @@ async def test_chaos_concurrent_rebuild_during_active_batch_ingestion() -> None:
         assert totals_out["totals"][0]["net_total_minor"] == batch_count * amount_per_sale
         assert final_reb["totals_sha256"] == totals_out["totals_sha256"]
         assert final_reb["aggregate_sha256"] == snap_out["aggregate_sha256"]
-        assert (await repo.list_totals("S-REB-LIVE"))[0][0].gross_sales_minor == 3000
+        assert (await repo.list_totals(TotalsQuery(store_id="S-REB-LIVE"))).totals[
+            0
+        ].gross_sales_minor == 3000
 
     # PG lock boundary check: ingest_batch_pg acquires shared LOCK_NS_REBUILD before entity locks
     calls: list[tuple[str, Any]] = []

@@ -144,9 +144,10 @@ async def test_scheduler_tick_paginates_persists_checkpoint_and_sends_admin_toke
                 200, json={"job_name": "daily_close", "last_closed_day": persisted_day}
             )
         if request.url.path == "/totals":
-            offset = int(request.url.params.get("offset", "0"))
-            totals = page_1_rows if offset == 0 else page_2_rows
-            return httpx.Response(200, json={"totals": totals, "totals_sha256": "abc"})
+            cursor = request.url.params.get("cursor")
+            if cursor is None:
+                return httpx.Response(200, json={"totals": page_1_rows, "next_cursor": "c-page-2"})
+            return httpx.Response(200, json={"totals": page_2_rows, "next_cursor": None})
         return httpx.Response(200, json={"ok": True})
 
     token = f"sched-{uuid4()}"

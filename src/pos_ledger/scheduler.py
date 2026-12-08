@@ -41,21 +41,26 @@ async def _fetch_all_totals(
     settings: Settings,
     page_size: int = TOTALS_PAGE_SIZE,
 ) -> list[dict[str, Any]]:
-    """Paginate through /totals so 300+ stores across multiple days are never truncated."""
+    """Keyset-cursor paginate /totals so 300+ stores across multiple days are never truncated."""
     rows: list[dict[str, Any]] = []
-    offset = 0
+    cursor: str | None = None
     while True:
+        params: dict[str, Any] = {"limit": page_size}
+        if cursor is not None:
+            params["cursor"] = cursor
         resp = await client.get(
             f"{settings.scheduler_target_url}/totals",
-            params={"limit": page_size, "offset": offset},
+            params=params,
             timeout=10.0,
         )
         resp.raise_for_status()
-        page = list(resp.json().get("totals", []))
+        payload = resp.json()
+        page = list(payload.get("totals", []))
         rows.extend(page)
-        if len(page) < page_size:
+        next_cursor = payload.get("next_cursor")
+        if not next_cursor or not page:
             return rows
-        offset += page_size
+        cursor = str(next_cursor)
 
 
 async def _load_last_closed_day(

@@ -55,10 +55,16 @@ from pos_ledger.repo.pg_queries import (
     fetch_parked_returns,
     fetch_quarantined_events,
     fetch_totals,
+    fetch_totals_checksum,
 )
 from pos_ledger.repo.pg_rebuild import create_snapshot_pg, rebuild_read_models_pg
 from pos_ledger.repo.postgres_repo import PostgresLedgerRepository
-from pos_ledger.repo.protocol import OnlineRedeemRequest, QuarantineFilter
+from pos_ledger.repo.protocol import (
+    OnlineRedeemRequest,
+    QuarantineFilter,
+    TotalsQuery,
+    encode_totals_cursor,
+)
 
 
 class _FakeCursor:
@@ -148,8 +154,12 @@ async def test_init_schema_and_postgres_repo_queries() -> None:
             [(1,)],  # health_check
             [
                 ("S-1", bday, 1000, 0, 0, 0, 1000, False, None),
-                ("S-2", bday, 500, 0, 0, 0, 500, False, None),
-            ],  # fetch_totals (all rows hashed; paginated/filtered returned)
+                ("S-1", date(2026, 12, 9), 500, 0, 0, 0, 500, False, None),
+            ],  # fetch_totals (SQL filtered/paginated; limit+1 -> next_cursor)
+            [
+                ("S-1", bday, 1000, 0, 0, 0, 1000, False, None),
+                ("S-1", date(2026, 12, 9), 500, 0, 0, 0, 500, False, None),
+            ],  # get_totals_checksum
             [("S-1", bday, bday, ev_id, 450)],  # fetch_adjustments
             [(ev_id, sale_id, "S-1", bday, 300, False)],  # fetch_parked_returns
             [("GC-1", 3000, 1000, 2000, 2500, False, 0, 1)],  # fetch_gift_card
@@ -183,7 +193,8 @@ async def test_init_schema_and_postgres_repo_queries() -> None:
     # Act
     await init_schema(pool)
     healthy = await repo.health_check()
-    totals_s1, sha_s1 = await repo.list_totals("S-1", limit=1, offset=0)
+    totals_page = await repo.list_totals(TotalsQuery(store_id="S-1", limit=1, offset=0))
+    sha_s1 = await repo.get_totals_checksum()
     adjs = await repo.list_adjustments("S-1", limit=10, offset=0)
     parked = await repo.list_parked_returns("S-1", limit=10, offset=0)
     card = await repo.get_gift_card("GC-1")
@@ -199,7 +210,9 @@ async def test_init_schema_and_postgres_repo_queries() -> None:
 
     # Assert
     assert healthy is True
-    assert len(totals_s1) == 1
+    assert len(totals_page.totals) == 1
+    assert totals_page.totals_sha256 is None
+    assert totals_page.next_cursor == encode_totals_cursor("S-1", bday)
     assert len(sha_s1) == 64
     assert adjs[0].delta_minor == 450
     assert parked[0].amount_minor == 300
@@ -692,8 +705,42 @@ async def test_postgres_repo_delegation_deterministic_close_and_idempotent_redee
     )
     assert close_insert_call[4][0] == datetime(2026, 12, 9, 7, 0, tzinfo=UTC)
     assert callable(fetch_totals)
+    assert callable(fetch_totals_checksum)
     assert callable(fetch_adjustments)
     assert callable(fetch_parked_returns)
     assert callable(fetch_offline_policy)
     assert callable(fetch_overspends)
     assert callable(fetch_quarantined_events)
+
+    # SQL-pushed WHERE, cursor, LIMIT/OFFSET, and checksum decoupling checks
+    raw_sql_conn = _FakeConnection(
+        responses=[
+            [
+                ("S-1", bday, 100, 0, 0, 0, 100, False, None),
+                ("S-2", bday, 200, 0, 0, 0, 200, False, None),
+            ],
+            [("S-2", bday, 200, 0, 0, 0, 200, False, None)],
+            [("S-1", bday, 100, 0, 0, 0, 100, False, None)],
+        ]
+    )
+    sql_conn = cast(AsyncConnection[Any], raw_sql_conn)
+    p1 = await fetch_totals(sql_conn, TotalsQuery(store_id="S-1", limit=1, offset=0))
+    assert p1.totals_sha256 is None
+    assert p1.next_cursor == encode_totals_cursor("S-1", bday)
+    assert len(raw_sql_conn.calls) == 1  # no extra checksum query when include_checksum=False
+
+    p2 = await fetch_totals(
+        sql_conn, TotalsQuery(limit=1, cursor=p1.next_cursor, include_checksum=True)
+    )
+    assert p2.next_cursor is None
+    assert len(p2.totals) == 1
+    assert p2.totals_sha256 is not None
+    assert len(p2.totals_sha256) == 64
+    assert "WHERE (%s::text IS NULL OR store_id = %s)" in raw_sql_conn.calls[0][0]
+    assert "LIMIT %s OFFSET %s" in raw_sql_conn.calls[0][0]
+    assert "(store_id, business_day) >" in raw_sql_conn.calls[1][0]
+    assert raw_sql_conn.calls[1][1][5] == 2  # limit + 1
+    assert raw_sql_conn.calls[1][1][6] == 0  # offset ignored when cursor supplied
+
+    with pytest.raises(InvalidEventError, match="Cannot combine cursor and offset"):
+        await fetch_totals(sql_conn, TotalsQuery(offset=1, cursor=p1.next_cursor))

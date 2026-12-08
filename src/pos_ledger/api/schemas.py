@@ -111,9 +111,16 @@ class StoreDayTotalOut(BaseModel):
 
 
 class TotalsListOut(BaseModel):
-    """Store-day totals collection with canonical SHA-256 checksum."""
+    """Paginated store-day totals collection with optional cursor and checksum."""
 
     totals: list[StoreDayTotalOut]
+    totals_sha256: str | None = None
+    next_cursor: str | None = None
+
+
+class TotalsChecksumOut(BaseModel):
+    """Canonical SHA-256 checksum over all store_daily_totals rows."""
+
     totals_sha256: str
 
 

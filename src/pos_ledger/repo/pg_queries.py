@@ -21,16 +21,34 @@ from pos_ledger.domain.models import (
     StoreDayTotal,
     deterministic_lease_id,
 )
-from pos_ledger.repo.protocol import OfflinePolicyView, QuarantineFilter, SchedulerCheckpoint
+from pos_ledger.repo.protocol import (
+    OfflinePolicyView,
+    QuarantineFilter,
+    SchedulerCheckpoint,
+    TotalsPage,
+    TotalsQuery,
+    decode_totals_cursor,
+    encode_totals_cursor,
+)
 
 
-async def fetch_totals(
-    conn: AsyncConnection[Any],
-    store_id: str | None = None,
-    limit: int = 200,
-    offset: int = 0,
-) -> tuple[list[StoreDayTotal], str]:
-    """Fetch paginated store-day totals and SHA-256 computed over ALL store-day rows."""
+def _row_to_store_total(r: tuple[Any, ...]) -> StoreDayTotal:
+    """Map a SQL row from store_daily_totals into StoreDayTotal."""
+    return StoreDayTotal(
+        store_id=str(r[0]),
+        business_day=r[1],
+        gross_sales_minor=int(r[2]),
+        returns_minor=int(r[3]),
+        voids_minor=int(r[4]),
+        adjustments_minor=int(r[5]),
+        net_total_minor=int(r[6]),
+        is_closed=bool(r[7]),
+        closed_at_seq=int(r[8]) if r[8] is not None else None,
+    )
+
+
+async def fetch_totals_checksum(conn: AsyncConnection[Any]) -> str:
+    """Compute canonical SHA-256 over all store_daily_totals rows."""
     cur = await conn.execute(
         """
         SELECT store_id, business_day, gross_sales_minor, returns_minor,
@@ -39,23 +57,45 @@ async def fetch_totals(
         ORDER BY store_id ASC, business_day ASC
         """
     )
-    all_totals = [
-        StoreDayTotal(
-            store_id=str(r[0]),
-            business_day=r[1],
-            gross_sales_minor=int(r[2]),
-            returns_minor=int(r[3]),
-            voids_minor=int(r[4]),
-            adjustments_minor=int(r[5]),
-            net_total_minor=int(r[6]),
-            is_closed=bool(r[7]),
-            closed_at_seq=int(r[8]) if r[8] is not None else None,
-        )
-        for r in await cur.fetchall()
-    ]
-    sha = compute_totals_sha256(all_totals)
-    filtered = all_totals if store_id is None else [t for t in all_totals if t.store_id == store_id]
-    return filtered[offset : offset + limit], sha
+    all_totals = [_row_to_store_total(r) for r in await cur.fetchall()]
+    return compute_totals_sha256(all_totals)
+
+
+async def fetch_totals(
+    conn: AsyncConnection[Any],
+    query: TotalsQuery | None = None,
+) -> TotalsPage:
+    """Fetch SQL-filtered and SQL-paginated store-day totals with optional checksum."""
+    q = query or TotalsQuery()
+    if q.cursor is not None and q.offset > 0:
+        from pos_ledger.domain.models import InvalidEventError
+
+        raise InvalidEventError("Cannot combine cursor and offset pagination")
+
+    after_store, after_day = (
+        decode_totals_cursor(q.cursor) if q.cursor is not None else (None, None)
+    )
+    sql_offset = 0 if q.cursor is not None else q.offset
+    cur = await conn.execute(
+        """
+        SELECT store_id, business_day, gross_sales_minor, returns_minor,
+               voids_minor, adjustments_minor, net_total_minor, is_closed, closed_at_seq
+        FROM store_daily_totals
+        WHERE (%s::text IS NULL OR store_id = %s)
+          AND (%s::text IS NULL OR (store_id, business_day) > (%s::text, %s::date))
+        ORDER BY store_id ASC, business_day ASC
+        LIMIT %s OFFSET %s
+        """,
+        (q.store_id, q.store_id, after_store, after_store, after_day, q.limit + 1, sql_offset),
+    )
+    fetched = [_row_to_store_total(r) for r in await cur.fetchall()]
+    has_more = len(fetched) > q.limit
+    page = fetched[: q.limit]
+    next_cursor = (
+        encode_totals_cursor(page[-1].store_id, page[-1].business_day) if has_more else None
+    )
+    sha = await fetch_totals_checksum(conn) if q.include_checksum else None
+    return TotalsPage(totals=page, totals_sha256=sha, next_cursor=next_cursor)
 
 
 async def fetch_adjustments(

@@ -1,5 +1,8 @@
 """Repository protocol and typed result DTOs shared by HTTP routes and adapters."""
 
+import base64
+import binascii
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Protocol
@@ -9,6 +12,7 @@ from pos_ledger.domain.models import (
     DayAdjustment,
     GiftCardOverspend,
     GiftCardState,
+    InvalidEventError,
     LedgerEvent,
     LoyaltyAccount,
     LoyaltyNegativeEvent,
@@ -96,18 +100,58 @@ class SchedulerCheckpoint:
     updated_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TotalsQuery:
+    """Filter, offset/cursor pagination, and optional checksum flags for totals queries."""
+
+    store_id: str | None = None
+    limit: int = 200
+    offset: int = 0
+    cursor: str | None = None
+    include_checksum: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsPage:
+    """Paginated store-day totals page with optional cursor and global checksum."""
+
+    totals: list[StoreDayTotal]
+    totals_sha256: str | None = None
+    next_cursor: str | None = None
+
+
+def encode_totals_cursor(store_id: str, business_day: date) -> str:
+    """Encode (store_id, business_day) keyset position as an opaque URL-safe cursor."""
+    raw = json.dumps([store_id, business_day.isoformat()], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_totals_cursor(cursor: str) -> tuple[str, date]:
+    """Decode and validate an opaque totals keyset cursor."""
+    try:
+        decoded = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        payload = json.loads(decoded)
+        if (
+            not isinstance(payload, list)
+            or len(payload) != 2
+            or not isinstance(payload[0], str)
+            or not isinstance(payload[1], str)
+            or not payload[0]
+        ):
+            raise ValueError("Malformed cursor structure")
+        return payload[0], date.fromisoformat(payload[1])
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise InvalidEventError("Invalid totals pagination cursor") from exc
+
+
 class LedgerRepository(Protocol):
     """Async persistence boundary implemented by PostgreSQL and in-memory adapters."""
 
     async def health_check(self) -> bool: ...
     async def ingest_batch(self, events: list[LedgerEvent]) -> BatchIngestResult: ...
     async def close_day(self, store_id: str, business_day: date) -> bool: ...
-    async def list_totals(
-        self,
-        store_id: str | None = None,
-        limit: int = 200,
-        offset: int = 0,
-    ) -> tuple[list[StoreDayTotal], str]: ...
+    async def list_totals(self, query: TotalsQuery | None = None) -> TotalsPage: ...
+    async def get_totals_checksum(self) -> str: ...
     async def list_adjustments(
         self,
         store_id: str,

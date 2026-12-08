@@ -25,6 +25,7 @@ from pos_ledger.domain.models import (
 )
 from pos_ledger.repo.pg_ingest import ingest_batch_pg
 from pos_ledger.repo.postgres_repo import PostgresLedgerRepository
+from pos_ledger.repo.protocol import TotalsQuery
 
 _LIVE_SKIP = pytest.mark.skipif(
     os.getenv("POS_LEDGER_RUN_LIVE_TESTS") != "1",
@@ -126,7 +127,7 @@ async def _live_pg_day_close_rebuild_and_kill(
         )
 
     await asyncio.gather(repo.close_day(race_store, bday), late_sale())
-    totals, _ = await repo.list_totals(store_id=race_store)
+    totals = (await repo.list_totals(TotalsQuery(store_id=race_store))).totals
     assert sum(t.net_total_minor for t in totals) == 800
 
     # Rebuild during live ingestion
@@ -146,7 +147,7 @@ async def _live_pg_day_close_rebuild_and_kill(
         )
 
     await asyncio.gather(*(active_sale(i) for i in range(6)), repo.rebuild(use_snapshots=False))
-    totals_after, _ = await repo.list_totals(store_id=race_store)
+    totals_after = (await repo.list_totals(TotalsQuery(store_id=race_store))).totals
     assert sum(t.net_total_minor for t in totals_after) == 1400
 
     # Abrupt connection kill / rollback mid-transaction
@@ -157,7 +158,7 @@ async def _live_pg_day_close_rebuild_and_kill(
     with pytest.raises(OperationalError, match="abrupt kill"):
         await _abrupt_kill_in_tx(pool, kill_ev)
 
-    kill_totals, _ = await repo.list_totals(store_id=kill_store)
+    kill_totals = (await repo.list_totals(TotalsQuery(store_id=kill_store))).totals
     assert kill_totals == []
 
 
@@ -245,7 +246,7 @@ async def test_live_docker_kill_api1_during_ingest_retry_and_rebuild() -> None:
         assert len(store_totals) == 1
         assert store_totals[0]["net_total_minor"] == expected_total
 
-        totals_before = (await client.get("/totals")).json()
+        totals_before = (await client.get("/totals/checksum")).json()
         reb = await client.post(
             "/admin/rebuild", json={"use_snapshots": False}, headers=headers, timeout=120.0
         )

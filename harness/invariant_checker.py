@@ -28,26 +28,33 @@ async def _fetch_all_totals(
     client: httpx.AsyncClient,
     store_id: str | None = None,
     page_size: int = 200,
+    *,
+    include_checksum: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Paginate /totals or /stores/{id}/totals until all rows are collected."""
+    """Keyset-cursor paginate /totals and optionally fetch /totals/checksum."""
     path = "/totals" if store_id is None else f"/stores/{store_id}/totals"
     rows: list[dict[str, Any]] = []
-    offset = 0
-    sha = ""
+    cursor: str | None = None
     while True:
-        resp = await client.get(
-            path,
-            params={"limit": page_size, "offset": offset},
-            timeout=30.0,
-        )
+        params: dict[str, Any] = {"limit": page_size}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = await client.get(path, params=params, timeout=30.0)
         resp.raise_for_status()
         payload = resp.json()
-        sha = str(payload["totals_sha256"])
         page = list(payload.get("totals", []))
         rows.extend(page)
-        if len(page) < page_size:
-            return rows, sha
-        offset += page_size
+        next_cursor = payload.get("next_cursor")
+        if not next_cursor or not page:
+            break
+        cursor = str(next_cursor)
+
+    sha = ""
+    if include_checksum:
+        chk_resp = await client.get("/totals/checksum", timeout=30.0)
+        chk_resp.raise_for_status()
+        sha = str(chk_resp.json()["totals_sha256"])
+    return rows, sha
 
 
 async def _fetch_all_paginated(
@@ -131,7 +138,7 @@ async def _verify_day_close_and_totals(
         resp = await client.post("/events/batch", json={"events": late_batch}, timeout=30.0)
         resp.raise_for_status()
 
-    after_rows, after_sha = await _fetch_all_totals(client)
+    after_rows, after_sha = await _fetch_all_totals(client, include_checksum=True)
     actual_map = {(r["store_id"], r["business_day"]): int(r["net_total_minor"]) for r in after_rows}
 
     closed_mutations = sum(
@@ -293,7 +300,7 @@ async def run_full_invariant_suite(
         reb_full.raise_for_status()
         reb_full_data = reb_full.json()
 
-        _, sha_live_after = await _fetch_all_totals(client)
+        _, sha_live_after = await _fetch_all_totals(client, include_checksum=True)
 
         assert load_metrics.partial_batches_observed == 0
         assert load_metrics.achieved_read_rps >= 40.0

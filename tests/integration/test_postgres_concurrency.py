@@ -18,7 +18,7 @@ from pos_ledger.domain.models import (
     QuarantineReason,
 )
 from pos_ledger.repo.postgres_repo import PostgresLedgerRepository
-from pos_ledger.repo.protocol import OnlineRedeemRequest
+from pos_ledger.repo.protocol import OnlineRedeemRequest, TotalsQuery
 
 pytestmark = [
     pytest.mark.integration,
@@ -137,7 +137,7 @@ async def _test_concurrent_day_close_and_rebuild_races(
         )
 
     await asyncio.gather(repo.close_day(race_store, bday), late_sale())
-    totals, _ = await repo.list_totals(store_id=race_store)
+    totals = (await repo.list_totals(TotalsQuery(store_id=race_store))).totals
     assert sum(t.net_total_minor for t in totals) == 700
 
     # Concurrent rebuild vs active batch ingest
@@ -157,7 +157,7 @@ async def _test_concurrent_day_close_and_rebuild_races(
         )
 
     await asyncio.gather(*(active_ingest(i) for i in range(5)), repo.rebuild(use_snapshots=False))
-    totals_after, _ = await repo.list_totals(store_id=race_store)
+    totals_after = (await repo.list_totals(TotalsQuery(store_id=race_store))).totals
     assert sum(t.net_total_minor for t in totals_after) == 1200
 
 
@@ -193,7 +193,7 @@ async def _run_postgres_concurrency_suite() -> None:
             await repo.ingest_batch(events)
 
         await asyncio.gather(*(send_batch(i) for i in range(6)))
-        totals, _ = await repo.list_totals(store_id=store_tag)
+        totals = (await repo.list_totals(TotalsQuery(store_id=store_tag))).totals
         assert len(totals) == 1
         assert totals[0].net_total_minor == 6 * 10 * 500
 
@@ -220,7 +220,7 @@ async def _run_postgres_concurrency_suite() -> None:
         await _test_concurrent_day_close_and_rebuild_races(repo, store_tag, bday, now)
 
         # Act 4: snapshot + full rebuild aggregate SHA-256 parity
-        _, sha_before = await repo.list_totals()
+        sha_before = await repo.get_totals_checksum()
         snap = await repo.create_snapshot()
         reb_snap = await repo.rebuild(use_snapshots=True)
         reb_full = await repo.rebuild(use_snapshots=False)

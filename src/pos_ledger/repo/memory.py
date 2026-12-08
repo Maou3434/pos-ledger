@@ -20,6 +20,7 @@ from pos_ledger.domain.models import (
     EventType,
     GiftCardOverspend,
     GiftCardState,
+    InvalidEventError,
     LedgerEvent,
     LedgerState,
     LoyaltyAccount,
@@ -40,6 +41,10 @@ from pos_ledger.repo.protocol import (
     RebuildResult,
     SchedulerCheckpoint,
     SnapshotResult,
+    TotalsPage,
+    TotalsQuery,
+    decode_totals_cursor,
+    encode_totals_cursor,
 )
 
 
@@ -164,21 +169,37 @@ class InMemoryLedgerRepository:
         res = await self.ingest_batch([ev])
         return res.accepted > 0
 
-    async def list_totals(
-        self,
-        store_id: str | None = None,
-        limit: int = 200,
-        offset: int = 0,
-    ) -> tuple[list[StoreDayTotal], str]:
-        """Return paginated store-day totals and canonical SHA-256 over all rows."""
+    def _filter_totals(self, query: TotalsQuery) -> list[StoreDayTotal]:
+        """Filter and sort store-day totals matching store_id and optional keyset cursor."""
+        after = decode_totals_cursor(query.cursor) if query.cursor is not None else None
         items = [
             t
             for t in self._state.store_totals.values()
-            if store_id is None or t.store_id == store_id
+            if (query.store_id is None or t.store_id == query.store_id)
+            and (after is None or (t.store_id, t.business_day) > after)
         ]
         items.sort(key=lambda t: (t.store_id, t.business_day))
-        sha = compute_totals_sha256(self._state.store_totals.values())
-        return items[offset : offset + limit], sha
+        return items
+
+    async def list_totals(self, query: TotalsQuery | None = None) -> TotalsPage:
+        """Return filtered/paginated store-day totals and optional global SHA-256."""
+        q = query or TotalsQuery()
+        if q.cursor is not None and q.offset > 0:
+            raise InvalidEventError("Cannot combine cursor and offset pagination")
+        items = self._filter_totals(q)
+        start = 0 if q.cursor is not None else q.offset
+        sliced = items[start : start + q.limit + 1]
+        has_more = len(sliced) > q.limit
+        page = sliced[: q.limit]
+        next_cursor = (
+            encode_totals_cursor(page[-1].store_id, page[-1].business_day) if has_more else None
+        )
+        sha = await self.get_totals_checksum() if q.include_checksum else None
+        return TotalsPage(totals=page, totals_sha256=sha, next_cursor=next_cursor)
+
+    async def get_totals_checksum(self) -> str:
+        """Compute canonical SHA-256 across all store-day totals."""
+        return compute_totals_sha256(self._state.store_totals.values())
 
     async def list_adjustments(
         self,

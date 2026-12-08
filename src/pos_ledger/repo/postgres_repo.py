@@ -18,7 +18,6 @@ from pos_ledger.domain.models import (
     LoyaltyNegativeEvent,
     ParkedReturn,
     QuarantinedEvent,
-    StoreDayTotal,
 )
 from pos_ledger.domain.projector import deterministic_day_close_event_id
 from pos_ledger.domain.totals import business_day_for_timestamp
@@ -33,6 +32,7 @@ from pos_ledger.repo.pg_queries import (
     fetch_quarantined_events,
     fetch_scheduler_checkpoint,
     fetch_totals,
+    fetch_totals_checksum,
 )
 from pos_ledger.repo.pg_queries import (
     upsert_scheduler_checkpoint as pg_upsert_scheduler_checkpoint,
@@ -46,6 +46,8 @@ from pos_ledger.repo.protocol import (
     RebuildResult,
     SchedulerCheckpoint,
     SnapshotResult,
+    TotalsPage,
+    TotalsQuery,
 )
 
 
@@ -99,15 +101,15 @@ class PostgresLedgerRepository:
         res = await self.ingest_batch([ev])
         return res.accepted > 0
 
-    async def list_totals(
-        self,
-        store_id: str | None = None,
-        limit: int = 200,
-        offset: int = 0,
-    ) -> tuple[list[StoreDayTotal], str]:
-        """Return paginated store-day totals and canonical SHA-256 over all rows."""
+    async def list_totals(self, query: TotalsQuery | None = None) -> TotalsPage:
+        """Return SQL-filtered/paginated store-day totals and optional global SHA-256."""
         async with self._pool.connection() as conn, conn.transaction():
-            return await fetch_totals(conn, store_id, limit=limit, offset=offset)
+            return await fetch_totals(conn, query)
+
+    async def get_totals_checksum(self) -> str:
+        """Compute canonical SHA-256 across all store-day totals."""
+        async with self._pool.connection() as conn, conn.transaction():
+            return await fetch_totals_checksum(conn)
 
     async def list_adjustments(
         self,

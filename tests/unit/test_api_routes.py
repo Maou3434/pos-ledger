@@ -147,7 +147,7 @@ def test_orphan_return_day_close_and_rebuild_hash_parity_via_api() -> None:
         assert adjs[0]["effective_business_day"] == "2026-12-08"
         assert adjs[0]["delta_minor"] == 450
 
-        before_sha = client.get("/totals").json()["totals_sha256"]
+        before_sha = client.get("/totals/checksum").json()["totals_sha256"]
         reb_snap = client.post("/admin/rebuild", json={"use_snapshots": True}).json()
         reb_full = client.post("/admin/rebuild", json={"use_snapshots": False}).json()
         assert reb_snap["totals_sha256"] == before_sha
@@ -683,19 +683,36 @@ def test_pagination_preserves_full_totals_sha256_and_quarantine_filters() -> Non
         client.post("/events/batch", json={"events": events})
 
         # Act
-        full = client.get("/totals").json()
+        full = client.get("/totals?include_checksum=true").json()
+        checksum_ep = client.get("/totals/checksum").json()
         page_1 = client.get("/totals?limit=2&offset=0").json()
         page_2 = client.get("/totals?limit=2&offset=2").json()
+        cursor_pages: list[str] = []
+        cursor: str | None = None
+        while True:
+            q_str = f"/totals?limit=2{f'&cursor={cursor}' if cursor else ''}"
+            cur_resp = client.get(q_str).json()
+            assert cur_resp["totals_sha256"] is None
+            cursor_pages.extend(row["store_id"] for row in cur_resp["totals"])
+            cursor = cur_resp["next_cursor"]
+            if cursor is None:
+                break
+
         q_filtered = client.get(
             "/reconciliation/quarantine?reason_code=GC_UNKNOWN_CARD&resolved=false&limit=1&offset=1"
         ).json()
 
         # Assert
         assert len(full["totals"]) == 5
+        assert checksum_ep["totals_sha256"] == full["totals_sha256"]
         assert len(page_1["totals"]) == 2
         assert len(page_2["totals"]) == 2
-        assert page_1["totals_sha256"] == full["totals_sha256"]
-        assert page_2["totals_sha256"] == full["totals_sha256"]
+        assert page_1["totals_sha256"] is None
+        assert page_1["next_cursor"] is not None
+        assert page_2["totals_sha256"] is None
+        assert cursor_pages == [f"S-PG-{i}" for i in range(5)]
+        assert client.get("/totals?cursor=bad-cursor").status_code == 422
+        assert client.get(f"/totals?cursor={page_1['next_cursor']}&offset=1").status_code == 422
         assert len(q_filtered) == 1
         assert q_filtered[0]["reason_code"] == "GC_UNKNOWN_CARD"
 

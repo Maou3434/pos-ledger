@@ -363,7 +363,7 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
         assert loy["burn_frozen"] is True
 
         # 8. Rebuild read models -> totals_sha256 and aggregate_sha256 match
-        sha_before = (await client.get("/totals")).json()["totals_sha256"]
+        sha_before = (await client.get("/totals/checksum")).json()["totals_sha256"]
         reb = (
             await client.post("/admin/rebuild", json={"use_snapshots": False}, headers=headers)
         ).json()
