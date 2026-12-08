@@ -229,6 +229,50 @@ def apply_giftcard_redeem(
     return _apply_unleased_offline_redeem(state, card, event, config, amount_minor)
 
 
+def _validate_leased_auth_evidence(
+    state: LedgerState,
+    card: GiftCardState,
+    lease: GiftCardLease,
+    event: LedgerEvent,
+    amount_minor: int,
+) -> bool:
+    """Require and validate lease_id for leased offline gift-card redemptions."""
+    raw_lease_id = event.payload.get("lease_id")
+    if raw_lease_id is None:
+        _record_gc_quarantine(
+            state,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Missing lease_id for leased store {event.store_id} on {card.card_id}",
+            amount_minor,
+        )
+        return False
+    try:
+        supplied_id = _parse_uuid_value(raw_lease_id)
+    except ValueError:
+        _record_gc_quarantine(
+            state,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Malformed lease_id {raw_lease_id!r} for {card.card_id}",
+            amount_minor,
+        )
+        return False
+    expected_id = lease.lease_id or deterministic_lease_id(
+        card.card_id, event.store_id, lease.lease_epoch
+    )
+    if supplied_id != expected_id:
+        _record_gc_quarantine(
+            state,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Mismatched lease_id {supplied_id} for {card.card_id} at {event.store_id}",
+            amount_minor,
+        )
+        return False
+    return True
+
+
 def _apply_leased_offline_redeem(
     state: LedgerState,
     card: GiftCardState,
@@ -236,32 +280,9 @@ def _apply_leased_offline_redeem(
     event: LedgerEvent,
     amount_minor: int,
 ) -> GiftCardOverspend | None:
-    """Validate lease_id and consume from store escrow lease without fallback."""
-    raw_lease_id = event.payload.get("lease_id")
-    if raw_lease_id is not None:
-        try:
-            supplied_id = _parse_uuid_value(raw_lease_id)
-        except ValueError:
-            _record_gc_quarantine(
-                state,
-                event,
-                QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-                f"Malformed lease_id {raw_lease_id!r} for {card.card_id}",
-                amount_minor,
-            )
-            return None
-        expected_id = lease.lease_id or deterministic_lease_id(
-            card.card_id, event.store_id, lease.lease_epoch
-        )
-        if supplied_id != expected_id:
-            _record_gc_quarantine(
-                state,
-                event,
-                QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-                f"Mismatched lease_id {supplied_id} for {card.card_id} at {event.store_id}",
-                amount_minor,
-            )
-            return None
+    """Validate mandatory lease_id and consume from store escrow lease without fallback."""
+    if not _validate_leased_auth_evidence(state, card, lease, event, amount_minor):
+        return None
 
     if lease.spent_minor + amount_minor > lease.leased_minor:
         _record_gc_quarantine(
@@ -298,7 +319,7 @@ def _validate_unleased_auth_evidence(
         return False
 
     raw_epoch = event.payload.get("auth_epoch")
-    if raw_epoch is not None and (
+    if (
         isinstance(raw_epoch, bool)
         or not isinstance(raw_epoch, int)
         or raw_epoch != card.fallback_epoch
@@ -307,7 +328,8 @@ def _validate_unleased_auth_evidence(
             state,
             event,
             QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-            f"Invalid auth_epoch {raw_epoch!r} (expected {card.fallback_epoch}) for {card.card_id}",
+            f"Missing or invalid auth_epoch {raw_epoch!r} "
+            f"(expected {card.fallback_epoch}) for {card.card_id}",
             amount_minor,
         )
         return False

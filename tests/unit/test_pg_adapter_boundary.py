@@ -462,7 +462,7 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
         "T-1",
         now,
         bday,
-        {"card_id": "GC-1", "amount_minor": 600, "mode": "offline"},
+        {"card_id": "GC-1", "amount_minor": 600, "mode": "offline", "auth_epoch": 0},
     )
     gc_unleased_ok = LedgerEvent(
         uuid4(),
@@ -471,7 +471,25 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
         "T-1",
         now,
         bday,
-        {"card_id": "GC-1", "amount_minor": 300, "mode": "offline"},
+        {"card_id": "GC-1", "amount_minor": 300, "mode": "offline", "auth_epoch": 0},
+    )
+    gc_missing_lease_id = LedgerEvent(
+        uuid4(),
+        EventType.GIFTCARD_REDEEM,
+        "S-1",
+        "T-1",
+        now,
+        bday,
+        {"card_id": "GC-1", "amount_minor": 100, "mode": "offline"},
+    )
+    gc_missing_epoch = LedgerEvent(
+        uuid4(),
+        EventType.GIFTCARD_REDEEM,
+        "S-2",
+        "T-1",
+        now,
+        bday,
+        {"card_id": "GC-1", "amount_minor": 100, "mode": "offline"},
     )
     loy_online_fail = LedgerEvent(
         uuid4(),
@@ -511,6 +529,12 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
             [],  # upsert gift_card_offline_usage
             [],  # update gift_cards (balance -100, overspend)
             [],  # insert gift_card_overspends
+            [(200, 0, 2000, 2500, 0)],  # gc_missing_lease_id -> card
+            [(1000, 0, deterministic_lease_id("GC-1", "S-1", 1), 1)],  # lease present
+            [],  # insert quarantined_events (missing lease_id)
+            [(200, 0, 2000, 2500, 0)],  # gc_missing_epoch -> card
+            [],  # lease empty
+            [],  # insert quarantined_events (missing auth_epoch)
             [(50, True)],  # loy_online_fail -> burn_frozen=True
             [(-600,)],  # project_loyalty -> upsert returning -600
             [(True,)],  # update burn_frozen + fraud_flagged RETURNING fraud_flagged
@@ -529,6 +553,8 @@ async def test_pg_gift_card_quarantine_loyalty_and_rebuild() -> None:
     assert await project_giftcard_redeem(conn, gc_unknown_off, cfg) == 1
     assert await project_giftcard_redeem(conn, gc_unleased_over_cap, cfg) == 1
     assert await project_giftcard_redeem(conn, gc_unleased_ok, cfg) == 0
+    assert await project_giftcard_redeem(conn, gc_missing_lease_id, cfg) == 1
+    assert await project_giftcard_redeem(conn, gc_missing_epoch, cfg) == 1
     with pytest.raises(InsufficientFundsError):
         await project_loyalty(conn, loy_online_fail, cfg)
     await project_loyalty(conn, loy_burn, cfg)

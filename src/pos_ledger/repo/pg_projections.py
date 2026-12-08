@@ -693,6 +693,50 @@ async def _debit_pg_card_balance(
         )
 
 
+async def _validate_pg_leased_auth(
+    conn: AsyncConnection[Any],
+    event: LedgerEvent,
+    card: GiftCardState,
+    lease: GiftCardLease,
+    amount_minor: int,
+) -> bool:
+    """Require and validate lease_id for leased offline gift-card redemptions."""
+    raw_lease_id = event.payload.get("lease_id")
+    if raw_lease_id is None:
+        await _quarantine_gc(
+            conn,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Missing lease_id for leased store {event.store_id} on {card.card_id}",
+            amount_minor,
+        )
+        return False
+    try:
+        supplied_id = _parse_optional_uuid(raw_lease_id)
+    except ValueError:
+        await _quarantine_gc(
+            conn,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Malformed lease_id {raw_lease_id!r} for {card.card_id}",
+            amount_minor,
+        )
+        return False
+    expected_id = lease.lease_id or deterministic_lease_id(
+        card.card_id, event.store_id, lease.lease_epoch
+    )
+    if supplied_id != expected_id:
+        await _quarantine_gc(
+            conn,
+            event,
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+            f"Mismatched lease_id {supplied_id} for {card.card_id} at {event.store_id}",
+            amount_minor,
+        )
+        return False
+    return True
+
+
 async def _apply_pg_leased_offline(
     conn: AsyncConnection[Any],
     event: LedgerEvent,
@@ -700,30 +744,9 @@ async def _apply_pg_leased_offline(
     lease: GiftCardLease,
     amount_minor: int,
 ) -> int:
-    """Validate lease_id and consume from store escrow lease without fallback."""
-    raw_lease_id = event.payload.get("lease_id")
-    if raw_lease_id is not None:
-        try:
-            supplied_id = _parse_optional_uuid(raw_lease_id)
-        except ValueError:
-            return await _quarantine_gc(
-                conn,
-                event,
-                QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-                f"Malformed lease_id {raw_lease_id!r} for {card.card_id}",
-                amount_minor,
-            )
-        expected_id = lease.lease_id or deterministic_lease_id(
-            card.card_id, event.store_id, lease.lease_epoch
-        )
-        if supplied_id != expected_id:
-            return await _quarantine_gc(
-                conn,
-                event,
-                QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-                f"Mismatched lease_id {supplied_id} for {card.card_id} at {event.store_id}",
-                amount_minor,
-            )
+    """Validate mandatory lease_id and consume from store escrow lease without fallback."""
+    if not await _validate_pg_leased_auth(conn, event, card, lease, amount_minor):
+        return 1
 
     if lease.spent_minor + amount_minor > lease.leased_minor:
         return await _quarantine_gc(
@@ -761,7 +784,7 @@ async def _validate_pg_unleased_auth(
         return False
 
     raw_epoch = event.payload.get("auth_epoch")
-    if raw_epoch is not None and (
+    if (
         isinstance(raw_epoch, bool)
         or not isinstance(raw_epoch, int)
         or raw_epoch != card.fallback_epoch
@@ -770,7 +793,8 @@ async def _validate_pg_unleased_auth(
             conn,
             event,
             QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-            f"Invalid auth_epoch {raw_epoch!r} (expected {card.fallback_epoch}) for {card.card_id}",
+            f"Missing or invalid auth_epoch {raw_epoch!r} "
+            f"(expected {card.fallback_epoch}) for {card.card_id}",
             amount_minor,
         )
         return False

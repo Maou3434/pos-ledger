@@ -215,7 +215,12 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
                         "store_id": "S-1",
                         "terminal_id": "T-1",
                         "occurred_at": datetime(2026, 12, 8, 12, 0, tzinfo=UTC).isoformat(),
-                        "payload": {"card_id": "GC-API", "amount_minor": 1000, "mode": "offline"},
+                        "payload": {
+                            "card_id": "GC-API",
+                            "amount_minor": 1000,
+                            "mode": "offline",
+                            "lease_id": pol_s1["lease_id"],
+                        },
                     },
                     {
                         "event_id": str(uuid4()),
@@ -223,7 +228,12 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
                         "store_id": "S-2",
                         "terminal_id": "T-9",
                         "occurred_at": datetime(2026, 12, 8, 12, 1, tzinfo=UTC).isoformat(),
-                        "payload": {"card_id": "GC-API", "amount_minor": 400, "mode": "offline"},
+                        "payload": {
+                            "card_id": "GC-API",
+                            "amount_minor": 400,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                     {
                         "event_id": str(uuid4()),
@@ -231,7 +241,12 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
                         "store_id": "S-4",
                         "terminal_id": "T-9",
                         "occurred_at": datetime(2026, 12, 8, 12, 2, tzinfo=UTC).isoformat(),
-                        "payload": {"card_id": "GC-API", "amount_minor": 400, "mode": "offline"},
+                        "payload": {
+                            "card_id": "GC-API",
+                            "amount_minor": 400,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                     {
                         "event_id": excess_id,
@@ -239,7 +254,12 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
                         "store_id": "S-5",
                         "terminal_id": "T-9",
                         "occurred_at": datetime(2026, 12, 8, 12, 3, tzinfo=UTC).isoformat(),
-                        "payload": {"card_id": "GC-API", "amount_minor": 1500, "mode": "offline"},
+                        "payload": {
+                            "card_id": "GC-API",
+                            "amount_minor": 1500,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                 ]
             },
@@ -656,6 +676,7 @@ def test_pagination_preserves_full_totals_sha256_and_quarantine_filters() -> Non
                         "card_id": "GC-PG" if idx < 3 else "MISSING-CARD",
                         "amount_minor": 1000,
                         "mode": "offline",
+                        "auth_epoch": 0,
                     },
                 }
             )

@@ -279,9 +279,14 @@ async def test_chaos_offline_gift_card_unauthorized_and_excess_quarantine() -> N
         ).json()["lease_id"]
         assert lease_id is not None
 
-        # Act 1: unknown card, bad lease_id, lease exceeded, fallback across restarts
-        ev_unknown = _gc_offline_event("GC-DOES-NOT-EXIST", "S-1", 200)
+        # Act 1: unknown card, missing/bad lease_id, missing/bad epoch, lease exceeded, fallback
+        ev_unknown = _gc_offline_event("GC-DOES-NOT-EXIST", "S-1", 200, auth_epoch=0)
+        ev_missing_lease = _gc_offline_event(card_id, "S-LEASE", 200)
         ev_bad_lease = _gc_offline_event(card_id, "S-LEASE", 200, lease_id=str(uuid4()))
+        ev_missing_epoch = _gc_offline_event(card_id, "S-UNL-MISSING", 100)
+        ev_forged_lease_unl = _gc_offline_event(
+            card_id, "S-UNL-FORGE", 100, lease_id=lease_id, auth_epoch=0
+        )
         ev_bad_epoch = _gc_offline_event(card_id, "S-UNL-BAD", 100, auth_epoch=99)
         ev_lease_over = _gc_offline_event(card_id, "S-LEASE", 1100, lease_id=lease_id)
 
@@ -294,7 +299,10 @@ async def test_chaos_offline_gift_card_unauthorized_and_excess_quarantine() -> N
             json={
                 "events": [
                     ev_unknown,
+                    ev_missing_lease,
                     ev_bad_lease,
+                    ev_missing_epoch,
+                    ev_forged_lease_unl,
                     ev_bad_epoch,
                     ev_lease_over,
                     ev_unl_part1,
@@ -304,7 +312,12 @@ async def test_chaos_offline_gift_card_unauthorized_and_excess_quarantine() -> N
         )
         assert r1.status_code == 200
         assert r1.json()["accepted"] == 1
-        assert r1.json()["quarantined"] == 5
+        assert r1.json()["quarantined"] == 8
+
+        # Replay of valid unleased event_id is idempotent duplicate; new event_id is bounded
+        r1_dup = await client.post("/events/batch", json={"events": [ev_unl_part1]})
+        assert r1_dup.status_code == 200
+        assert r1_dup.json()["duplicates"] == 1
 
         # Zero-dollar top-up must NOT advance fallback_epoch or clear cumulative usage
         await client.post("/gift-cards", json={"card_id": card_id, "balance_minor": 0})
@@ -317,7 +330,9 @@ async def test_chaos_offline_gift_card_unauthorized_and_excess_quarantine() -> N
         # Act 2: > K_max distinct unleased stores exhausting H_c while 1000 lease stays reserved
         # Unleased balance is 500 - 300 = 200; H_c = 2000 => max additional unleased = 2200.
         # 5 more stores * 400 = 2000 (overspend 1800 <= 2000); 6th store * 400 -> bound!
-        flood_events = [_gc_offline_event(card_id, f"S-FLOOD-{i}", 400) for i in range(6)]
+        flood_events = [
+            _gc_offline_event(card_id, f"S-FLOOD-{i}", 400, auth_epoch=0) for i in range(6)
+        ]
         r2 = await client.post("/events/batch", json={"events": flood_events})
 
         # Assert: 5 succeed (overspend <= H_c), 6th quarantined with GC_EXCEEDS_HARD_OVERSPEND_BOUND
@@ -335,7 +350,16 @@ async def test_chaos_offline_gift_card_unauthorized_and_excess_quarantine() -> N
         quarantined = (await client.get("/reconciliation/quarantine?limit=50")).json()
         reasons_by_id = {q["event_id"]: q["reason_code"] for q in quarantined}
         assert reasons_by_id[ev_unknown["event_id"]] == str(QuarantineReason.GC_UNKNOWN_CARD)
+        assert reasons_by_id[ev_missing_lease["event_id"]] == str(
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE
+        )
         assert reasons_by_id[ev_bad_lease["event_id"]] == str(
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE
+        )
+        assert reasons_by_id[ev_missing_epoch["event_id"]] == str(
+            QuarantineReason.GC_INVALID_AUTH_EVIDENCE
+        )
+        assert reasons_by_id[ev_forged_lease_unl["event_id"]] == str(
             QuarantineReason.GC_INVALID_AUTH_EVIDENCE
         )
         assert reasons_by_id[ev_bad_epoch["event_id"]] == str(

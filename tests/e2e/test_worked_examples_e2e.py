@@ -210,6 +210,9 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
             headers=headers,
         )
         assert lease_resp.status_code == 200
+        pol_sx = (
+            await client.get(f"/gift-cards/{gc_off}/offline-policy?store_id=S-X-{tag}")
+        ).json()
         excess_ev_id = str(uuid4())
         off_batch = await client.post(
             "/events/batch",
@@ -222,7 +225,12 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                         "terminal_id": "T-1",
                         "occurred_at": mon_ts,
                         "business_day": mon,
-                        "payload": {"card_id": gc_off, "amount_minor": 2500, "mode": "offline"},
+                        "payload": {
+                            "card_id": gc_off,
+                            "amount_minor": 2500,
+                            "mode": "offline",
+                            "lease_id": pol_sx["lease_id"],
+                        },
                     },
                     {
                         "event_id": str(uuid4()),
@@ -231,7 +239,12 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                         "terminal_id": "T-1",
                         "occurred_at": mon_ts,
                         "business_day": mon,
-                        "payload": {"card_id": gc_off, "amount_minor": 400, "mode": "offline"},
+                        "payload": {
+                            "card_id": gc_off,
+                            "amount_minor": 400,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                     {
                         "event_id": str(uuid4()),
@@ -240,7 +253,12 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                         "terminal_id": "T-1",
                         "occurred_at": mon_ts,
                         "business_day": mon,
-                        "payload": {"card_id": gc_off, "amount_minor": 400, "mode": "offline"},
+                        "payload": {
+                            "card_id": gc_off,
+                            "amount_minor": 400,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                     {
                         "event_id": excess_ev_id,
@@ -249,7 +267,12 @@ async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None
                         "terminal_id": "T-1",
                         "occurred_at": mon_ts,
                         "business_day": mon,
-                        "payload": {"card_id": gc_off, "amount_minor": 1500, "mode": "offline"},
+                        "payload": {
+                            "card_id": gc_off,
+                            "amount_minor": 1500,
+                            "mode": "offline",
+                            "auth_epoch": 0,
+                        },
                     },
                 ]
             },

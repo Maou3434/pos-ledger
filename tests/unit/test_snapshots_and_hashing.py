@@ -110,7 +110,7 @@ def _make_rich_state() -> LedgerState:
             terminal_id="T-1",
             occurred_at=datetime(2026, 12, 7, 9, 10, tzinfo=UTC),
             business_day=date(2026, 12, 7),
-            payload={"card_id": "GC-1", "amount_minor": 400, "mode": "offline"},
+            payload={"card_id": "GC-1", "amount_minor": 400, "mode": "offline", "auth_epoch": 0},
             ingest_seq=3,
         ),
         LedgerEvent(
@@ -120,7 +120,7 @@ def _make_rich_state() -> LedgerState:
             terminal_id="T-1",
             occurred_at=datetime(2026, 12, 7, 9, 15, tzinfo=UTC),
             business_day=date(2026, 12, 7),
-            payload={"card_id": "GC-1", "amount_minor": 400, "mode": "offline"},
+            payload={"card_id": "GC-1", "amount_minor": 400, "mode": "offline", "auth_epoch": 0},
             ingest_seq=4,
         ),
         LedgerEvent(

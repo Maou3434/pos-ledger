@@ -100,19 +100,19 @@ def test_gift_card_offline_overspend_bounded_and_flagged() -> None:
     ev_x = _gc_ev(
         EventType.GIFTCARD_REDEEM,
         "store-X",
-        {"card_id": "GC-OFF", "amount_minor": 400, "mode": "offline"},
+        {"card_id": "GC-OFF", "amount_minor": 400, "mode": "offline", "auth_epoch": 0},
         2,
     )
     ev_y = _gc_ev(
         EventType.GIFTCARD_REDEEM,
         "store-Y",
-        {"card_id": "GC-OFF", "amount_minor": 400, "mode": "offline"},
+        {"card_id": "GC-OFF", "amount_minor": 400, "mode": "offline", "auth_epoch": 0},
         3,
     )
     ev_excess = _gc_ev(
         EventType.GIFTCARD_REDEEM,
         "store-Z",
-        {"card_id": "GC-OFF", "amount_minor": 2500, "mode": "offline"},
+        {"card_id": "GC-OFF", "amount_minor": 2500, "mode": "offline", "auth_epoch": 0},
         4,
     )
 
@@ -370,7 +370,7 @@ def test_unleased_fallback_cumulative_epoch_and_replenishment() -> None:
         _gc_ev(
             EventType.GIFTCARD_REDEEM,
             "store-U",
-            {"card_id": "GC-EP", "amount_minor": 150, "mode": "offline"},
+            {"card_id": "GC-EP", "amount_minor": 150, "mode": "offline", "auth_epoch": 0},
             3,
         ),
         CFG,
@@ -378,7 +378,7 @@ def test_unleased_fallback_cumulative_epoch_and_replenishment() -> None:
     over_cap = _gc_ev(
         EventType.GIFTCARD_REDEEM,
         "store-U",
-        {"card_id": "GC-EP", "amount_minor": 1, "mode": "offline"},
+        {"card_id": "GC-EP", "amount_minor": 1, "mode": "offline", "auth_epoch": 0},
         4,
     )
     apply_event(state, over_cap, CFG)
@@ -475,7 +475,7 @@ def test_hard_overspend_bound_across_more_than_k_max_stores_reserves_leases() ->
             _gc_ev(
                 EventType.GIFTCARD_REDEEM,
                 f"store-U{idx}",
-                {"card_id": "GC-HARD", "amount_minor": 200, "mode": "offline"},
+                {"card_id": "GC-HARD", "amount_minor": 200, "mode": "offline", "auth_epoch": 0},
                 3 + idx,
             ),
             cfg,
@@ -483,7 +483,7 @@ def test_hard_overspend_bound_across_more_than_k_max_stores_reserves_leases() ->
     seventh = _gc_ev(
         EventType.GIFTCARD_REDEEM,
         "store-U6",
-        {"card_id": "GC-HARD", "amount_minor": 200, "mode": "offline"},
+        {"card_id": "GC-HARD", "amount_minor": 200, "mode": "offline", "auth_epoch": 0},
         9,
     )
     apply_event(state, seventh, cfg)
@@ -493,7 +493,12 @@ def test_hard_overspend_bound_across_more_than_k_max_stores_reserves_leases() ->
         _gc_ev(
             EventType.GIFTCARD_REDEEM,
             "store-L",
-            {"card_id": "GC-HARD", "amount_minor": 1500, "mode": "offline"},
+            {
+                "card_id": "GC-HARD",
+                "amount_minor": 1500,
+                "mode": "offline",
+                "lease_id": str(deterministic_lease_id("GC-HARD", "store-L", 1)),
+            },
             10,
         ),
         cfg,
@@ -540,3 +545,93 @@ def test_invalid_redeem_mode_and_issue_limits_raise_invalid_event_error() -> Non
             ),
             CFG,
         )
+
+
+def test_mandatory_offline_auth_evidence_rejects_missing_stale_forged_and_replays() -> None:
+    # Arrange
+    state = LedgerState()
+    apply_event(
+        state,
+        _gc_ev(EventType.GIFTCARD_ISSUED, "HQ", {"card_id": "GC-AUTH", "balance_minor": 2000}, 1),
+        CFG,
+    )
+    apply_event(
+        state,
+        _gc_ev(
+            EventType.GIFTCARD_LEASE_GRANTED,
+            "store-L",
+            {"card_id": "GC-AUTH", "leased_minor": 600},
+            2,
+        ),
+        CFG,
+    )
+    valid_lease_id = str(deterministic_lease_id("GC-AUTH", "store-L", 1))
+
+    # Act 1: missing lease_id on leased store & malformed/forged lease_id -> quarantined
+    missing_lease = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-L",
+        {"card_id": "GC-AUTH", "amount_minor": 200, "mode": "offline"},
+        3,
+    )
+    bad_lease_fmt = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-L",
+        {"card_id": "GC-AUTH", "amount_minor": 200, "mode": "offline", "lease_id": "not-uuid"},
+        4,
+    )
+    # Act 2: missing auth_epoch, forged lease_id on unleased store, future/stale auth_epoch
+    missing_epoch = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-U",
+        {"card_id": "GC-AUTH", "amount_minor": 200, "mode": "offline"},
+        5,
+    )
+    forged_lease_unleased = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-U",
+        {
+            "card_id": "GC-AUTH",
+            "amount_minor": 200,
+            "mode": "offline",
+            "lease_id": valid_lease_id,
+            "auth_epoch": 0,
+        },
+        6,
+    )
+    future_epoch = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-U",
+        {"card_id": "GC-AUTH", "amount_minor": 200, "mode": "offline", "auth_epoch": 1},
+        7,
+    )
+    for ev in (missing_lease, bad_lease_fmt, missing_epoch, forged_lease_unleased, future_epoch):
+        apply_event(state, ev, CFG)
+        assert (
+            state.quarantined_events[ev.event_id].reason_code
+            == QuarantineReason.GC_INVALID_AUTH_EVIDENCE
+        )
+
+    assert state.gift_cards["GC-AUTH"].balance_minor == 2000
+
+    # Act 3: replay same valid evidence (same event_id -> idempotent dedup; new event_id -> bounded)
+    leased_ok = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-L",
+        {"card_id": "GC-AUTH", "amount_minor": 600, "mode": "offline", "lease_id": valid_lease_id},
+        8,
+    )
+    assert apply_event(state, leased_ok, CFG, dedup=True) is True
+    assert apply_event(state, leased_ok, CFG, dedup=True) is False
+    replayed_new_id = _gc_ev(
+        EventType.GIFTCARD_REDEEM,
+        "store-L",
+        {"card_id": "GC-AUTH", "amount_minor": 100, "mode": "offline", "lease_id": valid_lease_id},
+        9,
+    )
+    apply_event(state, replayed_new_id, CFG, dedup=True)
+    assert (
+        state.quarantined_events[replayed_new_id.event_id].reason_code
+        == QuarantineReason.GC_EXCEEDS_LEASE_ALLOWANCE
+    )
+    assert state.gift_cards["GC-AUTH"].balance_minor == 1400

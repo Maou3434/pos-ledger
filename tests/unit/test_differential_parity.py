@@ -37,6 +37,7 @@ from pos_ledger.domain.models import (
     QuarantineReason,
     SaleRecord,
     StoreDayTotal,
+    deterministic_lease_id,
 )
 from pos_ledger.domain.projector import apply_events
 from pos_ledger.repo.memory import InMemoryLedgerRepository
@@ -1001,6 +1002,7 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
         ),
     ]
 
+    par_lease_id = str(deterministic_lease_id("GC-PAR", "S-1", 1))
     b3 = [
         LedgerEvent(
             uuid4(),
@@ -1027,7 +1029,7 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
             "T-1",
             t0 + timedelta(minutes=1),
             d1,
-            {"card_id": "GC-PAR", "amount_minor": 700, "mode": "offline"},
+            {"card_id": "GC-PAR", "amount_minor": 700, "mode": "offline", "lease_id": par_lease_id},
         ),
         LedgerEvent(
             uuid4(),
@@ -1036,7 +1038,16 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
             "T-1",
             t0 + timedelta(minutes=2),
             d1,
-            {"card_id": "GC-PAR", "amount_minor": 400, "mode": "offline"},
+            {"card_id": "GC-PAR", "amount_minor": 400, "mode": "offline", "lease_id": par_lease_id},
+        ),
+        LedgerEvent(
+            uuid4(),
+            EventType.GIFTCARD_REDEEM,
+            "S-1",
+            "T-1",
+            t0 + timedelta(minutes=2, seconds=30),
+            d1,
+            {"card_id": "GC-PAR", "amount_minor": 100, "mode": "offline"},
         ),
         LedgerEvent(
             uuid4(),
@@ -1045,7 +1056,7 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
             "T-1",
             t0 + timedelta(minutes=3),
             d1,
-            {"card_id": "GC-PAR", "amount_minor": 350, "mode": "offline"},
+            {"card_id": "GC-PAR", "amount_minor": 350, "mode": "offline", "auth_epoch": 0},
         ),
         LedgerEvent(
             uuid4(),
@@ -1053,6 +1064,15 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
             "S-2",
             "T-1",
             t0 + timedelta(minutes=4),
+            d1,
+            {"card_id": "GC-PAR", "amount_minor": 100, "mode": "offline", "auth_epoch": 0},
+        ),
+        LedgerEvent(
+            uuid4(),
+            EventType.GIFTCARD_REDEEM,
+            "S-2",
+            "T-1",
+            t0 + timedelta(minutes=4, seconds=30),
             d1,
             {"card_id": "GC-PAR", "amount_minor": 100, "mode": "offline"},
         ),
@@ -1063,7 +1083,7 @@ def _build_comprehensive_event_batches() -> list[list[LedgerEvent]]:
             "T-1",
             t0 + timedelta(minutes=5),
             d1,
-            {"card_id": "GC-NOPE", "amount_minor": 100, "mode": "offline"},
+            {"card_id": "GC-NOPE", "amount_minor": 100, "mode": "offline", "auth_epoch": 0},
         ),
         LedgerEvent(
             uuid4(),
@@ -1165,6 +1185,7 @@ async def test_differential_parity_normal_duplicate_quarantine_and_rebuild() -> 
         str(QuarantineReason.RETURN_ON_VOIDED_SALE),
         str(QuarantineReason.GC_EXCEEDS_LEASE_ALLOWANCE),
         str(QuarantineReason.GC_EXCEEDS_FALLBACK_ALLOWANCE),
+        str(QuarantineReason.GC_INVALID_AUTH_EVIDENCE),
         str(QuarantineReason.GC_UNKNOWN_CARD),
     } <= reasons
 
