@@ -324,6 +324,29 @@ def _synthetic_return_event(
     )
 
 
+def _parked_return_quarantine_spec(
+    ret_id: UUID,
+    sale_id: UUID,
+    is_voided: bool,
+    amt_and_rem: tuple[int, int, datetime],
+) -> tuple[QuarantineReason, str, int, datetime]:
+    """Build exact domain-matching quarantine descriptor for a parked return."""
+    amt_int, remaining, detected_at = amt_and_rem
+    if is_voided:
+        return (
+            QuarantineReason.RETURN_ON_VOIDED_SALE,
+            f"Parked return {ret_id} targets voided sale {sale_id}",
+            amt_int,
+            detected_at,
+        )
+    return (
+        QuarantineReason.RETURN_EXCEEDS_SALE,
+        f"Parked return {amt_int} exceeds remaining refundable {remaining} on sale {sale_id}",
+        amt_int,
+        detected_at,
+    )
+
+
 async def _drain_parked_returns(
     conn: AsyncConnection[Any],
     sale_id: UUID,
@@ -349,18 +372,11 @@ async def _drain_parked_returns(
     total_ret = 0
     for ret_id, store_id, bday, amt in rows:
         amt_int = int(amt)
-        if is_voided or total_ret + amt_int > sale_amount:
-            reason = (
-                QuarantineReason.RETURN_ON_VOIDED_SALE
-                if is_voided
-                else QuarantineReason.RETURN_EXCEEDS_SALE
+        remaining = sale_amount - total_ret
+        if is_voided or amt_int > remaining:
+            spec = _parked_return_quarantine_spec(
+                ret_id, sale_id, is_voided, (amt_int, remaining, parent_event.occurred_at)
             )
-            detail = (
-                f"Parked return {ret_id} targets voided sale {sale_id}"
-                if is_voided
-                else f"Parked return {amt_int} exceeds remaining {sale_amount - total_ret}"
-            )
-            spec = (reason, detail, amt_int, parent_event.occurred_at)
             deferred_q += await _quarantine_return(conn, ret_id, str(store_id), sale_id, spec)
             continue
         total_ret += amt_int
@@ -409,7 +425,8 @@ async def project_return(conn: AsyncConnection[Any], event: LedgerEvent) -> int:
     if returned_minor + amount_minor > sale_amount:
         spec = (
             QuarantineReason.RETURN_EXCEEDS_SALE,
-            f"Return {amount_minor} exceeds remaining {sale_amount - returned_minor}",
+            f"Return {amount_minor} exceeds remaining refundable "
+            f"{sale_amount - returned_minor} on sale {sale_id}",
             amount_minor,
             event.occurred_at,
         )
@@ -689,7 +706,13 @@ async def _apply_pg_leased_offline(
         try:
             supplied_id = _parse_optional_uuid(raw_lease_id)
         except ValueError:
-            supplied_id = None
+            return await _quarantine_gc(
+                conn,
+                event,
+                QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
+                f"Malformed lease_id {raw_lease_id!r} for {card.card_id}",
+                amount_minor,
+            )
         expected_id = lease.lease_id or deterministic_lease_id(
             card.card_id, event.store_id, lease.lease_epoch
         )
@@ -698,7 +721,7 @@ async def _apply_pg_leased_offline(
                 conn,
                 event,
                 QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-                f"Invalid or mismatched lease_id {raw_lease_id!r} for {card.card_id}",
+                f"Mismatched lease_id {supplied_id} for {card.card_id} at {event.store_id}",
                 amount_minor,
             )
 
@@ -747,7 +770,7 @@ async def _validate_pg_unleased_auth(
             conn,
             event,
             QuarantineReason.GC_INVALID_AUTH_EVIDENCE,
-            f"Invalid auth_epoch {raw_epoch!r} (expected {card.fallback_epoch})",
+            f"Invalid auth_epoch {raw_epoch!r} (expected {card.fallback_epoch}) for {card.card_id}",
             amount_minor,
         )
         return False
