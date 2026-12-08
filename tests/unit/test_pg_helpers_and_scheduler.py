@@ -7,11 +7,21 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from harness.benchmark_10m import seed_synthetic_events
+from harness.benchmark_10m import (
+    BenchmarkConfig,
+    build_bulk_loyalty_events,
+    build_complete_snapshot_state,
+    build_pre_snapshot_events,
+    build_tail_events,
+    seed_synthetic_events,
+)
 
-from pos_ledger.config import Settings
+from pos_ledger.config import LedgerConfig, Settings
 from pos_ledger.db.pool import load_schema_sql
-from pos_ledger.domain.models import EventType, LedgerEvent
+from pos_ledger.domain.hashing import compute_projection_checksums
+from pos_ledger.domain.models import EventType, LedgerEvent, LedgerState
+from pos_ledger.domain.projector import apply_event
+from pos_ledger.domain.snapshots import deserialize_ledger_state, serialize_ledger_state
 from pos_ledger.repo.pg_locks import (
     LOCK_NS_CARD,
     LOCK_NS_LOYALTY,
@@ -209,3 +219,61 @@ async def test_benchmark_10m_seed_populates_non_null_payload_hash() -> None:
     assert "payload_hash" in sql
     assert "sha256(" in sql
     assert params[-1] == 100
+
+
+def test_benchmark_10m_complete_snapshot_matches_full_replay_all_7_projections() -> None:
+    # Arrange
+    bench_cfg = BenchmarkConfig(
+        total_events=600,
+        snapshot_at_seq=450,
+        pre_snapshot_mixed_events=100,
+        num_stores=10,
+        num_loyalty_accounts=20,
+    )
+    ledger_cfg = LedgerConfig()
+    bulk_events = build_bulk_loyalty_events(bench_cfg)
+    pre_events, pending_orphan_sale, tombstone_sale = build_pre_snapshot_events(bench_cfg)
+    tail_events = build_tail_events(bench_cfg, pending_orphan_sale, tombstone_sale)
+
+    # Act 1: full replay from seq=0 across all 600 events
+    full_state = LedgerState()
+    for ev in bulk_events + pre_events + tail_events:
+        apply_event(full_state, ev, ledger_cfg, dedup=False)
+    full_checksums = compute_projection_checksums(full_state)
+
+    # Act 2: complete synthetic v2 snapshot at seq=450 -> serialize/deserialize -> tail replay
+    snap_state = build_complete_snapshot_state(bench_cfg, pre_events, ledger_cfg)
+    blob, snap_totals_sha = serialize_ledger_state(snap_state)
+    snap_checksums = compute_projection_checksums(snap_state)
+    restored = deserialize_ledger_state(
+        blob,
+        expected_sha256=snap_totals_sha,
+        expected_aggregate_sha256=snap_checksums.aggregate_sha256,
+    )
+    for ev in tail_events:
+        apply_event(restored, ev, ledger_cfg, dedup=False)
+    rebuilt_checksums = compute_projection_checksums(restored)
+
+    # Assert: ALL 11 projection collections are non-empty and all 7 hashes + aggregate match
+    assert len(bulk_events) == 350
+    assert len(pre_events) == 100
+    assert len(tail_events) == 150
+    assert snap_state.store_totals
+    assert snap_state.day_adjustments
+    assert snap_state.sales_index
+    assert snap_state.parked_returns
+    assert snap_state.gift_cards
+    assert snap_state.gift_card_leases
+    assert snap_state.offline_usage
+    assert snap_state.gift_card_overspends
+    assert snap_state.loyalty_accounts
+    assert snap_state.loyalty_negative_events
+    assert snap_state.quarantined_events
+
+    assert rebuilt_checksums == full_checksums
+    assert restored.max_ingest_seq == bench_cfg.total_events
+    assert restored.sales_index == full_state.sales_index
+    assert restored.parked_returns == full_state.parked_returns
+    assert restored.gift_cards == full_state.gift_cards
+    assert restored.loyalty_accounts == full_state.loyalty_accounts
+    assert restored.quarantined_events == full_state.quarantined_events
