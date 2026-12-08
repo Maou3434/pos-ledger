@@ -64,8 +64,30 @@ services:
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
-      - api-1
-      - api-2
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pos-ledger-scheduler
+    restart: unless-stopped
+    command: ["python", "-m", "pos_ledger.scheduler"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://pos_ledger:pos_ledger_dev@postgres:5432/pos_ledger}
+      DAY_CLOSE_HOUR_LOCAL: ${DAY_CLOSE_HOUR_LOCAL:-2}
+      SCHEDULER_TARGET_URL: http://nginx:80
+      SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}
+    depends_on:
+      - nginx
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pos_ledger.scheduler; print('ok')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

@@ -9,8 +9,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-COPY pyproject.toml ./
-RUN uv sync --no-dev --no-install-project
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
 
 FROM python:3.12-slim-bookworm AS runtime
 
@@ -27,7 +27,7 @@ USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["python", "-c", "from pos_ledger.core import health_check; print(health_check('api'))"]
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=6 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()"]
 
-CMD ["python", "-m", "http.server", "8000"]
+CMD ["uvicorn", "pos_ledger.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
