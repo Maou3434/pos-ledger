@@ -1,0 +1,39 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# Logs & analysis artifacts
+*.log
+.scannerwork/
+coverage/
+htmlcov/
+coverage.xml
+lcov.info
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+dist/
+build/
+*.egg-info/
+
+# Assessment prompt and submission archives
+Aptos Interns Hiring 2027 Coding Questions.pdf
+*.zip
