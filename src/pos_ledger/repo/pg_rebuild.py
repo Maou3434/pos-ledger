@@ -6,11 +6,12 @@ from typing import Any
 from psycopg import AsyncConnection
 
 from pos_ledger.config import LedgerConfig
-from pos_ledger.domain.hashing import compute_totals_sha256
+from pos_ledger.domain.hashing import compute_projection_checksums
 from pos_ledger.domain.models import (
     DayAdjustment,
     EventType,
     GiftCardLease,
+    GiftCardOfflineUsage,
     GiftCardOverspend,
     GiftCardState,
     LedgerEvent,
@@ -18,6 +19,7 @@ from pos_ledger.domain.models import (
     LoyaltyAccount,
     LoyaltyNegativeEvent,
     ParkedReturn,
+    QuarantinedEvent,
     SaleRecord,
     StoreDayTotal,
 )
@@ -32,13 +34,14 @@ from pos_ledger.repo.protocol import RebuildResult, SnapshotResult
 
 
 async def _load_state_from_tables(conn: AsyncConnection[Any]) -> LedgerState:
-    """Read all current read-model tables into a LedgerState for snapshotting."""
+    """Read all 11 read-model tables into a LedgerState for snapshotting."""
     seq_cur = await conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM events")
     seq_row = await seq_cur.fetchone()
     state = LedgerState(max_ingest_seq=int(seq_row[0]) if seq_row else 0)
 
     await _load_totals_and_sales(conn, state)
-    await _load_cards_and_loyalty(conn, state)
+    await _load_cards_and_usage(conn, state)
+    await _load_loyalty_and_quarantine(conn, state)
     return state
 
 
@@ -79,24 +82,33 @@ async def _load_totals_and_sales(conn: AsyncConnection[Any], state: LedgerState)
         state.parked_returns[p.return_id] = p
 
 
-async def _load_cards_and_loyalty(conn: AsyncConnection[Any], state: LedgerState) -> None:
-    """Populate gift cards, leases, overspends, and loyalty accounts."""
+async def _load_cards_and_usage(conn: AsyncConnection[Any], state: LedgerState) -> None:
+    """Populate gift cards, leases, offline usage epochs, and overspends."""
     cur = await conn.execute(
         "SELECT card_id, balance_minor, leased_total_minor, max_offline_overspend_minor, "
-        "per_store_offline_cap_minor, flagged_overspend, overspend_minor FROM gift_cards"
+        "per_store_offline_cap_minor, flagged_overspend, overspend_minor, fallback_epoch "
+        "FROM gift_cards"
     )
     for r in await cur.fetchall():
         c = GiftCardState(
-            str(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]), bool(r[5]), int(r[6])
+            str(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]), bool(r[5]), int(r[6]), int(r[7])
         )
         state.gift_cards[c.card_id] = c
 
     cur = await conn.execute(
-        "SELECT card_id, store_id, leased_minor, spent_minor FROM gift_card_leases"
+        "SELECT card_id, store_id, leased_minor, spent_minor, lease_id, lease_epoch "
+        "FROM gift_card_leases"
     )
     for r in await cur.fetchall():
-        lease = GiftCardLease(str(r[0]), str(r[1]), int(r[2]), int(r[3]))
+        lease = GiftCardLease(str(r[0]), str(r[1]), int(r[2]), int(r[3]), r[4], int(r[5]))
         state.gift_card_leases[(lease.card_id, lease.store_id)] = lease
+
+    cur = await conn.execute(
+        "SELECT card_id, store_id, fallback_epoch, spent_minor FROM gift_card_offline_usage"
+    )
+    for r in await cur.fetchall():
+        usage = GiftCardOfflineUsage(str(r[0]), str(r[1]), int(r[2]), int(r[3]))
+        state.offline_usage[(usage.card_id, usage.store_id, usage.fallback_epoch)] = usage
 
     cur = await conn.execute(
         "SELECT card_id, store_id, event_id, overspend_minor, detected_at "
@@ -107,6 +119,9 @@ async def _load_cards_and_loyalty(conn: AsyncConnection[Any], state: LedgerState
             GiftCardOverspend(str(r[0]), str(r[1]), r[2], int(r[3]), r[4])
         )
 
+
+async def _load_loyalty_and_quarantine(conn: AsyncConnection[Any], state: LedgerState) -> None:
+    """Populate loyalty accounts, negative events, and quarantined events."""
     cur = await conn.execute(
         "SELECT account_id, earned_total, burned_total, balance, burn_frozen, fraud_flagged "
         "FROM loyalty_accounts"
@@ -124,11 +139,32 @@ async def _load_cards_and_loyalty(conn: AsyncConnection[Any], state: LedgerState
             LoyaltyNegativeEvent(str(r[0]), str(r[1]), r[2], int(r[3]), bool(r[4]), r[5])
         )
 
+    cur = await conn.execute(
+        "SELECT quarantine_id, event_id, event_type, store_id, entity_id, "
+        "reason_code, detail, amount_minor, detected_at, resolved "
+        "FROM quarantined_events"
+    )
+    for r in await cur.fetchall():
+        q = QuarantinedEvent(
+            r[0],
+            r[1],
+            str(r[2]),
+            str(r[3]),
+            str(r[4]),
+            str(r[5]),
+            str(r[6]),
+            int(r[7]),
+            r[8],
+            bool(r[9]),
+        )
+        state.quarantined_events[q.event_id] = q
+
 
 async def create_snapshot_pg(conn: AsyncConnection[Any]) -> SnapshotResult:
-    """Capture a verified projection snapshot at the current max ingest_seq."""
+    """Capture a verified v2 projection snapshot under exclusive rebuild lock."""
     await conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_NS_REBUILD, 1))
     state = await _load_state_from_tables(conn)
+    checksums = compute_projection_checksums(state)
     blob, totals_sha = serialize_ledger_state(state)
     await conn.execute(
         """
@@ -141,11 +177,17 @@ async def create_snapshot_pg(conn: AsyncConnection[Any]) -> SnapshotResult:
         """,
         (state.max_ingest_seq, SNAPSHOT_SCHEMA_VERSION, totals_sha, blob),
     )
-    return SnapshotResult(state.max_ingest_seq, totals_sha, len(blob))
+    return SnapshotResult(
+        snapshot_seq=state.max_ingest_seq,
+        totals_sha256=totals_sha,
+        blob_bytes=len(blob),
+        aggregate_sha256=checksums.aggregate_sha256,
+        projection_hashes=checksums.as_dict(),
+    )
 
 
 async def _restore_best_snapshot(conn: AsyncConnection[Any]) -> tuple[LedgerState, int]:
-    """Load the newest valid snapshot or fall back to an empty state at seq 0."""
+    """Load the newest valid v2 snapshot or fall back to an empty state at seq 0."""
     cur = await conn.execute(
         "SELECT snapshot_seq, totals_sha256, state_blob FROM projection_snapshots "
         "ORDER BY snapshot_seq DESC"
@@ -160,7 +202,7 @@ async def _restore_best_snapshot(conn: AsyncConnection[Any]) -> tuple[LedgerStat
 
 
 async def _write_rebuilt_state(conn: AsyncConnection[Any], state: LedgerState) -> None:
-    """Truncate read models and bulk-load rebuilt state using PostgreSQL COPY."""
+    """Truncate the 11 read-model tables (preserving scheduler_checkpoints) and COPY-load."""
     await conn.execute(
         """
         TRUNCATE TABLE
@@ -170,15 +212,17 @@ async def _write_rebuilt_state(conn: AsyncConnection[Any], state: LedgerState) -
             parked_returns,
             gift_cards,
             gift_card_leases,
+            gift_card_offline_usage,
             gift_card_overspends,
             loyalty_accounts,
-            loyalty_negative_events
+            loyalty_negative_events,
+            quarantined_events
         RESTART IDENTITY
         """
     )
     await _copy_totals_and_sales(conn, state)
     await _copy_cards_and_leases(conn, state)
-    await _copy_loyalty_tables(conn, state)
+    await _copy_loyalty_and_quarantine(conn, state)
 
 
 async def _copy_totals_and_sales(conn: AsyncConnection[Any], state: LedgerState) -> None:
@@ -243,12 +287,12 @@ async def _copy_totals_and_sales(conn: AsyncConnection[Any], state: LedgerState)
 
 
 async def _copy_cards_and_leases(conn: AsyncConnection[Any], state: LedgerState) -> None:
-    """Bulk-copy gift cards, leases, and overspends."""
+    """Bulk-copy gift cards, leases, offline usage epochs, and overspends."""
     async with conn.cursor() as cur:
         async with cur.copy(
             "COPY gift_cards (card_id, balance_minor, leased_total_minor, "
             "max_offline_overspend_minor, per_store_offline_cap_minor, "
-            "flagged_overspend, overspend_minor) FROM STDIN"
+            "flagged_overspend, overspend_minor, fallback_epoch) FROM STDIN"
         ) as copy:
             for c in state.gift_cards.values():
                 await copy.write_row(
@@ -260,15 +304,30 @@ async def _copy_cards_and_leases(conn: AsyncConnection[Any], state: LedgerState)
                         c.per_store_offline_cap_minor,
                         c.flagged_overspend,
                         c.overspend_minor,
+                        c.fallback_epoch,
                     )
                 )
         async with cur.copy(
-            "COPY gift_card_leases (card_id, store_id, leased_minor, spent_minor) FROM STDIN"
+            "COPY gift_card_leases (card_id, store_id, leased_minor, spent_minor, "
+            "lease_id, lease_epoch) FROM STDIN"
         ) as copy:
             for lease in state.gift_card_leases.values():
                 await copy.write_row(
-                    (lease.card_id, lease.store_id, lease.leased_minor, lease.spent_minor)
+                    (
+                        lease.card_id,
+                        lease.store_id,
+                        lease.leased_minor,
+                        lease.spent_minor,
+                        lease.lease_id,
+                        lease.lease_epoch,
+                    )
                 )
+        async with cur.copy(
+            "COPY gift_card_offline_usage (card_id, store_id, fallback_epoch, spent_minor) "
+            "FROM STDIN"
+        ) as copy:
+            for u in state.offline_usage.values():
+                await copy.write_row((u.card_id, u.store_id, u.fallback_epoch, u.spent_minor))
         async with cur.copy(
             "COPY gift_card_overspends (card_id, store_id, event_id, overspend_minor, detected_at) "
             "FROM STDIN"
@@ -279,8 +338,8 @@ async def _copy_cards_and_leases(conn: AsyncConnection[Any], state: LedgerState)
                 )
 
 
-async def _copy_loyalty_tables(conn: AsyncConnection[Any], state: LedgerState) -> None:
-    """Bulk-copy loyalty accounts and negative-balance audit events."""
+async def _copy_loyalty_and_quarantine(conn: AsyncConnection[Any], state: LedgerState) -> None:
+    """Bulk-copy loyalty accounts, negative-balance audit events, and quarantined events."""
     async with conn.cursor() as cur:
         async with cur.copy(
             "COPY loyalty_accounts (account_id, earned_total, burned_total, balance, "
@@ -312,6 +371,25 @@ async def _copy_loyalty_tables(conn: AsyncConnection[Any], state: LedgerState) -
                         n.occurred_at,
                     )
                 )
+        async with cur.copy(
+            "COPY quarantined_events (quarantine_id, event_id, event_type, store_id, entity_id, "
+            "reason_code, detail, amount_minor, detected_at, resolved) FROM STDIN"
+        ) as copy:
+            for q in state.quarantined_events.values():
+                await copy.write_row(
+                    (
+                        q.quarantine_id,
+                        q.event_id,
+                        q.event_type,
+                        q.store_id,
+                        q.entity_id,
+                        q.reason_code,
+                        q.detail,
+                        q.amount_minor,
+                        q.detected_at,
+                        q.resolved,
+                    )
+                )
 
 
 async def rebuild_read_models_pg(
@@ -331,7 +409,7 @@ async def rebuild_read_models_pg(
         await stream_cur.execute(
             """
             SELECT ingest_seq, event_id, event_type, store_id, terminal_id,
-                   occurred_at, business_day, payload
+                   occurred_at, business_day, payload, payload_hash
             FROM events
             WHERE ingest_seq > %s
             ORDER BY ingest_seq ASC
@@ -348,11 +426,20 @@ async def rebuild_read_models_pg(
                 occurred_at=r[5],
                 business_day=r[6],
                 payload=dict(r[7]),
+                payload_hash=str(r[8]),
             )
             apply_event(state, ev, config, dedup=False)
             replayed += 1
 
     await _write_rebuilt_state(conn, state)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    totals_sha = compute_totals_sha256(state.store_totals.values())
-    return RebuildResult(replayed, snap_seq, state.max_ingest_seq, elapsed_ms, totals_sha)
+    checksums = compute_projection_checksums(state)
+    return RebuildResult(
+        events_replayed=replayed,
+        snapshot_used_seq=snap_seq,
+        target_seq=state.max_ingest_seq,
+        elapsed_ms=elapsed_ms,
+        totals_sha256=checksums.store_totals_sha256,
+        aggregate_sha256=checksums.aggregate_sha256,
+        projection_hashes=checksums.as_dict(),
+    )

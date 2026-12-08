@@ -1,5 +1,6 @@
 """Read-only PostgreSQL query helpers for totals, adjustments, gift cards, and loyalty."""
 
+from datetime import date
 from typing import Any
 
 from psycopg import AsyncConnection
@@ -16,16 +17,20 @@ from pos_ledger.domain.models import (
     LoyaltyAccount,
     LoyaltyNegativeEvent,
     ParkedReturn,
+    QuarantinedEvent,
     StoreDayTotal,
+    deterministic_lease_id,
 )
-from pos_ledger.repo.protocol import OfflinePolicyView
+from pos_ledger.repo.protocol import OfflinePolicyView, QuarantineFilter, SchedulerCheckpoint
 
 
 async def fetch_totals(
     conn: AsyncConnection[Any],
     store_id: str | None = None,
+    limit: int = 200,
+    offset: int = 0,
 ) -> tuple[list[StoreDayTotal], str]:
-    """Fetch store-day totals and compute canonical SHA-256 over ALL store-day rows."""
+    """Fetch paginated store-day totals and SHA-256 computed over ALL store-day rows."""
     cur = await conn.execute(
         """
         SELECT store_id, business_day, gross_sales_minor, returns_minor,
@@ -49,13 +54,17 @@ async def fetch_totals(
         for r in await cur.fetchall()
     ]
     sha = compute_totals_sha256(all_totals)
-    if store_id is None:
-        return all_totals, sha
-    return [t for t in all_totals if t.store_id == store_id], sha
+    filtered = all_totals if store_id is None else [t for t in all_totals if t.store_id == store_id]
+    return filtered[offset : offset + limit], sha
 
 
-async def fetch_adjustments(conn: AsyncConnection[Any], store_id: str) -> list[DayAdjustment]:
-    """Fetch adjustment entries for a store."""
+async def fetch_adjustments(
+    conn: AsyncConnection[Any],
+    store_id: str,
+    limit: int = 200,
+    offset: int = 0,
+) -> list[DayAdjustment]:
+    """Fetch paginated adjustment entries for a store."""
     cur = await conn.execute(
         """
         SELECT store_id, effective_business_day, original_business_day,
@@ -63,8 +72,9 @@ async def fetch_adjustments(conn: AsyncConnection[Any], store_id: str) -> list[D
         FROM day_adjustments
         WHERE store_id = %s
         ORDER BY adjustment_id ASC
+        LIMIT %s OFFSET %s
         """,
-        (store_id,),
+        (store_id, limit, offset),
     )
     return [
         DayAdjustment(
@@ -78,16 +88,22 @@ async def fetch_adjustments(conn: AsyncConnection[Any], store_id: str) -> list[D
     ]
 
 
-async def fetch_parked_returns(conn: AsyncConnection[Any], store_id: str) -> list[ParkedReturn]:
-    """Fetch unresolved parked orphan returns for a store."""
+async def fetch_parked_returns(
+    conn: AsyncConnection[Any],
+    store_id: str,
+    limit: int = 200,
+    offset: int = 0,
+) -> list[ParkedReturn]:
+    """Fetch paginated unresolved parked orphan returns for a store."""
     cur = await conn.execute(
         """
         SELECT return_id, sale_id, store_id, business_day, amount_minor, resolved
         FROM parked_returns
         WHERE store_id = %s AND NOT resolved
         ORDER BY return_id ASC
+        LIMIT %s OFFSET %s
         """,
-        (store_id,),
+        (store_id, limit, offset),
     )
     return [
         ParkedReturn(
@@ -107,7 +123,7 @@ async def fetch_gift_card(conn: AsyncConnection[Any], card_id: str) -> GiftCardS
     cur = await conn.execute(
         """
         SELECT card_id, balance_minor, leased_total_minor, max_offline_overspend_minor,
-               per_store_offline_cap_minor, flagged_overspend, overspend_minor
+               per_store_offline_cap_minor, flagged_overspend, overspend_minor, fallback_epoch
         FROM gift_cards
         WHERE card_id = %s
         """,
@@ -124,6 +140,7 @@ async def fetch_gift_card(conn: AsyncConnection[Any], card_id: str) -> GiftCardS
         per_store_offline_cap_minor=int(row[4]),
         flagged_overspend=bool(row[5]),
         overspend_minor=int(row[6]),
+        fallback_epoch=int(row[7]),
     )
 
 
@@ -133,50 +150,68 @@ async def fetch_offline_policy(
     store_id: str,
     config: LedgerConfig,
 ) -> OfflinePolicyView:
-    """Compute offline allowance for (card_id, store_id) from DB lease and caps."""
+    """Compute offline allowance for (card_id, store_id) from DB lease, usage, and caps."""
     card = await fetch_gift_card(conn, card_id)
     cur = await conn.execute(
-        "SELECT leased_minor, spent_minor FROM gift_card_leases "
+        "SELECT leased_minor, spent_minor, lease_id, lease_epoch FROM gift_card_leases "
         "WHERE card_id = %s AND store_id = %s",
         (card_id, store_id),
     )
-    row = await cur.fetchone()
+    lease_row = await cur.fetchone()
     lease = (
         GiftCardLease(
-            card_id=card_id,
-            store_id=store_id,
-            leased_minor=int(row[0]),
-            spent_minor=int(row[1]),
+            card_id, store_id, int(lease_row[0]), int(lease_row[1]), lease_row[2], int(lease_row[3])
         )
-        if row is not None
+        if lease_row is not None
         else None
     )
-    leased_rem = max(0, lease.leased_minor - lease.spent_minor) if lease else 0
+    usage_cur = await conn.execute(
+        "SELECT spent_minor FROM gift_card_offline_usage "
+        "WHERE card_id = %s AND store_id = %s AND fallback_epoch = %s",
+        (card_id, store_id, card.fallback_epoch),
+    )
+    usage_row = await usage_cur.fetchone()
+    spent_usage = int(usage_row[0]) if usage_row is not None else 0
+    active = lease is not None and lease.leased_minor > 0
+    leased_rem = max(0, lease.leased_minor - lease.spent_minor) if active and lease else 0
+    lease_id = (
+        (lease.lease_id or deterministic_lease_id(card_id, store_id, lease.lease_epoch))
+        if active and lease is not None
+        else None
+    )
     fallback = min(
         card.per_store_offline_cap_minor,
         card.max_offline_overspend_minor // max(1, config.gift_card_max_concurrent_unleased_stores),
     )
     allowance = compute_offline_allowance(
-        card, lease, config.gift_card_max_concurrent_unleased_stores
+        card, lease, config.gift_card_max_concurrent_unleased_stores, spent_usage
     )
     return OfflinePolicyView(
-        card_id=card_id,
-        store_id=store_id,
-        allowance_minor=allowance,
-        leased_remaining_minor=leased_rem,
-        fallback_cap_minor=fallback,
-        max_offline_overspend_minor=card.max_offline_overspend_minor,
+        card_id,
+        store_id,
+        allowance,
+        leased_rem,
+        fallback,
+        card.max_offline_overspend_minor,
+        lease_id,
+        card.fallback_epoch,
     )
 
 
-async def fetch_overspends(conn: AsyncConnection[Any]) -> list[GiftCardOverspend]:
-    """Fetch all recorded gift-card overspends."""
+async def fetch_overspends(
+    conn: AsyncConnection[Any],
+    limit: int = 200,
+    offset: int = 0,
+) -> list[GiftCardOverspend]:
+    """Fetch paginated gift-card overspend incidents."""
     cur = await conn.execute(
         """
         SELECT card_id, store_id, event_id, overspend_minor, detected_at
         FROM gift_card_overspends
         ORDER BY overspend_id ASC
-        """
+        LIMIT %s OFFSET %s
+        """,
+        (limit, offset),
     )
     return [
         GiftCardOverspend(
@@ -185,6 +220,46 @@ async def fetch_overspends(conn: AsyncConnection[Any]) -> list[GiftCardOverspend
             event_id=r[2],
             overspend_minor=int(r[3]),
             detected_at=r[4],
+        )
+        for r in await cur.fetchall()
+    ]
+
+
+async def fetch_quarantined_events(
+    conn: AsyncConnection[Any],
+    store_id: str | None = None,
+    limit: int = 200,
+    offset: int = 0,
+    filters: QuarantineFilter | None = None,
+) -> list[QuarantinedEvent]:
+    """Fetch paginated quarantined reconciliation events matching optional filters."""
+    reason_code = filters.reason_code if filters is not None else None
+    resolved = filters.resolved if filters is not None else None
+    cur = await conn.execute(
+        """
+        SELECT quarantine_id, event_id, event_type, store_id, entity_id,
+               reason_code, detail, amount_minor, detected_at, resolved
+        FROM quarantined_events
+        WHERE (%s::text IS NULL OR store_id = %s)
+          AND (%s::text IS NULL OR reason_code = %s)
+          AND (%s::boolean IS NULL OR resolved = %s)
+        ORDER BY detected_at ASC, event_id ASC
+        LIMIT %s OFFSET %s
+        """,
+        (store_id, store_id, reason_code, reason_code, resolved, resolved, limit, offset),
+    )
+    return [
+        QuarantinedEvent(
+            quarantine_id=r[0],
+            event_id=r[1],
+            event_type=str(r[2]),
+            store_id=str(r[3]),
+            entity_id=str(r[4]),
+            reason_code=str(r[5]),
+            detail=str(r[6]),
+            amount_minor=int(r[7]),
+            detected_at=r[8],
+            resolved=bool(r[9]),
         )
         for r in await cur.fetchall()
     ]
@@ -235,3 +310,50 @@ async def fetch_loyalty_account(
         for r in await neg_cur.fetchall()
     ]
     return acc, negs
+
+
+async def fetch_scheduler_checkpoint(
+    conn: AsyncConnection[Any],
+    job_name: str,
+) -> SchedulerCheckpoint | None:
+    """Fetch durable scheduler checkpoint for job_name, if present."""
+    cur = await conn.execute(
+        "SELECT job_name, last_closed_day, updated_at "
+        "FROM scheduler_checkpoints WHERE job_name = %s",
+        (job_name,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None
+    return SchedulerCheckpoint(
+        job_name=str(row[0]),
+        last_closed_day=row[1],
+        updated_at=row[2],
+    )
+
+
+async def upsert_scheduler_checkpoint(
+    conn: AsyncConnection[Any],
+    job_name: str,
+    last_closed_day: date | None,
+) -> SchedulerCheckpoint:
+    """Insert or update durable scheduler checkpoint for job_name."""
+    cur = await conn.execute(
+        """
+        INSERT INTO scheduler_checkpoints (job_name, last_closed_day, updated_at)
+        VALUES (%s, %s, now())
+        ON CONFLICT (job_name) DO UPDATE
+        SET last_closed_day = EXCLUDED.last_closed_day,
+            updated_at = now()
+        RETURNING job_name, last_closed_day, updated_at
+        """,
+        (job_name, last_closed_day),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise RuntimeError(f"Failed to upsert scheduler checkpoint for {job_name}")
+    return SchedulerCheckpoint(
+        job_name=str(row[0]),
+        last_closed_day=row[1],
+        updated_at=row[2],
+    )
