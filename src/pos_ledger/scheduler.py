@@ -3,19 +3,92 @@
 import asyncio
 import logging
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from pos_ledger.config import Settings
 
 logger = logging.getLogger(__name__)
+SCHEDULER_JOB_NAME = "daily_close"
+TOTALS_PAGE_SIZE = 200
 
 
-def due_close_cutoff_day(now: datetime, close_hour: int) -> date | None:
-    """Return the latest business_day eligible for 02:00 close, or None before cutoff."""
-    if now.hour >= close_hour:
-        return (now - timedelta(days=1)).date()
+def due_close_cutoff_day(
+    now: datetime,
+    close_hour: int,
+    store_timezone: str = "UTC",
+) -> date | None:
+    """Return the latest business_day eligible for 02:00 close in store_timezone, or None."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    local_now = now.astimezone(ZoneInfo(store_timezone))
+    if local_now.hour >= close_hour:
+        return (local_now - timedelta(days=1)).date()
     return None
+
+
+def _admin_headers(settings: Settings) -> dict[str, str]:
+    """Return X-Admin-Token header mapping when admin_api_token is configured."""
+    if settings.admin_api_token:
+        return {"X-Admin-Token": settings.admin_api_token}
+    return {}
+
+
+async def _fetch_all_totals(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    page_size: int = TOTALS_PAGE_SIZE,
+) -> list[dict[str, Any]]:
+    """Paginate through /totals so 300+ stores across multiple days are never truncated."""
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        resp = await client.get(
+            f"{settings.scheduler_target_url}/totals",
+            params={"limit": page_size, "offset": offset},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        page = list(resp.json().get("totals", []))
+        rows.extend(page)
+        if len(page) < page_size:
+            return rows
+        offset += page_size
+
+
+async def _load_last_closed_day(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    headers: dict[str, str],
+) -> date | None:
+    """Fetch the durable last_closed_day checkpoint from the API."""
+    resp = await client.get(
+        f"{settings.scheduler_target_url}/admin/scheduler-state",
+        params={"job_name": SCHEDULER_JOB_NAME},
+        headers=headers,
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    raw = resp.json().get("last_closed_day")
+    return date.fromisoformat(str(raw)) if raw else None
+
+
+async def _save_last_closed_day(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    cutoff: date,
+    headers: dict[str, str],
+) -> None:
+    """Persist the durable last_closed_day checkpoint to the API."""
+    resp = await client.put(
+        f"{settings.scheduler_target_url}/admin/scheduler-state",
+        json={"job_name": SCHEDULER_JOB_NAME, "last_closed_day": cutoff.isoformat()},
+        headers=headers,
+        timeout=10.0,
+    )
+    resp.raise_for_status()
 
 
 async def run_scheduler_tick(
@@ -24,15 +97,18 @@ async def run_scheduler_tick(
     now: datetime,
     closed_days: set[date],
 ) -> int:
-    """Close any open store-days at/before the 02:00 cutoff and take a snapshot."""
-    cutoff = due_close_cutoff_day(now, settings.day_close_hour_local)
+    """Close any open store-days at/before the 02:00 cutoff, snapshot, and checkpoint."""
+    cutoff = due_close_cutoff_day(now, settings.day_close_hour_local, settings.store_timezone)
     if cutoff is None or cutoff in closed_days:
         return 0
 
-    totals_resp = await client.get(f"{settings.scheduler_target_url}/totals", timeout=10.0)
-    totals_resp.raise_for_status()
-    rows = totals_resp.json().get("totals", [])
+    headers = _admin_headers(settings)
+    persisted_day = await _load_last_closed_day(client, settings, headers)
+    if persisted_day is not None and persisted_day >= cutoff:
+        closed_days.add(cutoff)
+        return 0
 
+    rows = await _fetch_all_totals(client, settings)
     closed_count = 0
     for row in rows:
         bday = date.fromisoformat(str(row["business_day"]))
@@ -45,8 +121,13 @@ async def run_scheduler_tick(
             close_resp.raise_for_status()
             closed_count += 1
 
-    snap_resp = await client.post(f"{settings.scheduler_target_url}/admin/snapshot", timeout=10.0)
+    snap_resp = await client.post(
+        f"{settings.scheduler_target_url}/admin/snapshot",
+        headers=headers,
+        timeout=10.0,
+    )
     snap_resp.raise_for_status()
+    await _save_last_closed_day(client, settings, cutoff, headers)
     closed_days.add(cutoff)
     return closed_count
 
