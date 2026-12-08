@@ -1,17 +1,18 @@
 """Unit tests for FastAPI routes using InMemoryLedgerRepository."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from harness.generator import SENTINEL_STORE, compute_sentinel_expectations, generate_100k_workload
 
 from pos_ledger.api.app import create_app
 from pos_ledger.config import Settings
 from pos_ledger.repo.memory import InMemoryLedgerRepository
 
 
-def _client() -> TestClient:
-    settings = Settings(replica_id="api-test")
+def _client(admin_token: str | None = None) -> TestClient:
+    settings = Settings(replica_id="api-test", admin_api_token=admin_token)
     repo = InMemoryLedgerRepository(settings.to_ledger_config())
     return TestClient(create_app(settings=settings, repo=repo))
 
@@ -54,7 +55,13 @@ def test_health_and_batch_ingest_with_float_rejection() -> None:
         }
         r1 = client.post("/events/batch", json={"events": [event, event]})
         assert r1.status_code == 200
-        assert r1.json() == {"accepted": 1, "duplicates": 1, "max_ingest_seq": 1}
+        assert r1.json() == {
+            "accepted": 1,
+            "duplicates": 1,
+            "quarantined": 0,
+            "deferred_quarantined": 0,
+            "max_ingest_seq": 1,
+        }
 
 
 def test_orphan_return_day_close_and_rebuild_hash_parity_via_api() -> None:
@@ -157,7 +164,10 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
         pol_s1 = client.get("/gift-cards/GC-API/offline-policy?store_id=S-1").json()
         pol_s2 = client.get("/gift-cards/GC-API/offline-policy?store_id=S-2").json()
         assert pol_s1["allowance_minor"] == 1000
+        assert pol_s1["lease_id"] is not None
         assert pol_s2["allowance_minor"] == 400
+        assert pol_s2["lease_id"] is None
+        assert pol_s2["auth_epoch"] == 0
 
         # Online spend of 2000 succeeds (3000 - 1000 leased = 2000 online available)
         ok_redeem = client.post(
@@ -183,27 +193,63 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
             },
         )
         assert fail_redeem.status_code == 409
+        assert "detail" in fail_redeem.json()
 
-        # Offline overspend at S-2 -> flagged & listed in /gift-cards/overspends
-        client.post(
+        # Consume leased allowance at S-1 (1000), then 2 unleased offline spends of 400 (C_fallback)
+        # push balance negative (-800, within H_c = 2000) and get flagged;
+        # an excess unleased spend of 1500 (> 400) is quarantined with zero balance mutation.
+        excess_id = str(uuid4())
+        batch_resp = client.post(
             "/events/batch",
             json={
                 "events": [
                     {
                         "event_id": str(uuid4()),
                         "event_type": "giftcard_redeem",
+                        "store_id": "S-1",
+                        "terminal_id": "T-1",
+                        "occurred_at": datetime(2026, 12, 8, 12, 0, tzinfo=UTC).isoformat(),
+                        "payload": {"card_id": "GC-API", "amount_minor": 1000, "mode": "offline"},
+                    },
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_redeem",
                         "store_id": "S-2",
                         "terminal_id": "T-9",
-                        "occurred_at": datetime(2026, 12, 8, 12, 0, tzinfo=UTC).isoformat(),
+                        "occurred_at": datetime(2026, 12, 8, 12, 1, tzinfo=UTC).isoformat(),
+                        "payload": {"card_id": "GC-API", "amount_minor": 400, "mode": "offline"},
+                    },
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_redeem",
+                        "store_id": "S-4",
+                        "terminal_id": "T-9",
+                        "occurred_at": datetime(2026, 12, 8, 12, 2, tzinfo=UTC).isoformat(),
+                        "payload": {"card_id": "GC-API", "amount_minor": 400, "mode": "offline"},
+                    },
+                    {
+                        "event_id": excess_id,
+                        "event_type": "giftcard_redeem",
+                        "store_id": "S-5",
+                        "terminal_id": "T-9",
+                        "occurred_at": datetime(2026, 12, 8, 12, 3, tzinfo=UTC).isoformat(),
                         "payload": {"card_id": "GC-API", "amount_minor": 1500, "mode": "offline"},
-                    }
+                    },
                 ]
             },
         )
+        assert batch_resp.status_code == 200
+        assert batch_resp.json()["accepted"] == 3
+        assert batch_resp.json()["quarantined"] == 1
+
         card_after = client.get("/gift-cards/GC-API").json()
         assert card_after["flagged_overspend"] is True
-        assert card_after["overspend_minor"] == 500
-        assert len(client.get("/gift-cards/overspends").json()) == 1
+        assert card_after["overspend_minor"] == 800
+        assert len(client.get("/gift-cards/overspends").json()) == 2
+        quarantine = client.get("/reconciliation/quarantine").json()
+        assert len(quarantine) == 1
+        assert quarantine[0]["event_id"] == excess_id
+        assert quarantine[0]["reason_code"] == "GC_EXCEEDS_FALLBACK_ALLOWANCE"
 
         # Missing card -> 404; loyalty 404 & negative-balance freeze
         assert client.get("/gift-cards/NOPE").status_code == 404
@@ -227,3 +273,336 @@ def test_gift_card_and_loyalty_endpoints_with_error_mapping() -> None:
         assert loy["balance"] == -200
         assert loy["burn_frozen"] is True
         assert len(loy["negative_events"]) == 1
+
+
+def test_naive_occurred_at_rejected_at_validation_even_with_business_day() -> None:
+    # Arrange
+    with _client() as client:
+        client.post("/gift-cards", json={"card_id": "GC-TZ", "balance_minor": 1000})
+
+        # Act: batch event with naive occurred_at and explicit business_day
+        batch_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "sale",
+                        "store_id": "S-1",
+                        "terminal_id": "T-1",
+                        "occurred_at": "2026-12-08T12:00:00",
+                        "business_day": "2026-12-08",
+                        "payload": {"amount_minor": 500},
+                    }
+                ]
+            },
+        )
+        redeem_resp = client.post(
+            "/gift-cards/GC-TZ/redeem",
+            json={
+                "event_id": str(uuid4()),
+                "store_id": "S-1",
+                "terminal_id": "T-1",
+                "amount_minor": 100,
+                "occurred_at": "2026-12-08T12:00:00",
+            },
+        )
+
+        # Assert
+        assert batch_resp.status_code == 422
+        assert redeem_resp.status_code == 422
+
+
+def test_batch_rollback_error_contract_mappings() -> None:
+    # Arrange
+    with _client() as client:
+        ts = datetime(2026, 12, 8, 12, 0, tzinfo=UTC).isoformat()
+        client.post("/gift-cards", json={"card_id": "GC-ERR", "balance_minor": 500})
+        dup_id = str(uuid4())
+        client.post(
+            "/events/batch",
+            json={
+                "batch_id": str(uuid4()),
+                "events": [
+                    {
+                        "event_id": dup_id,
+                        "event_type": "sale",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "schema_version": 2,
+                        "terminal_seq": 1,
+                        "payload": {"sale_id": dup_id, "amount_minor": 1000},
+                    }
+                ],
+            },
+        )
+
+        # Act 1: conflicting payload under same event_id rolls back preceding valid event
+        other_sale = str(uuid4())
+        conflict_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": other_sale,
+                        "event_type": "sale",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"sale_id": other_sale, "amount_minor": 700},
+                    },
+                    {
+                        "event_id": dup_id,
+                        "event_type": "sale",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"sale_id": dup_id, "amount_minor": 9999},
+                    },
+                ]
+            },
+        )
+        totals_after_conflict = client.get("/stores/S-ERR/totals").json()["totals"]
+
+        # Act 2: online insufficient funds, unknown card, lease limit exceeded, invalid event
+        funds_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_redeem",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"card_id": "GC-ERR", "amount_minor": 900, "mode": "online"},
+                    }
+                ]
+            },
+        )
+        missing_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_redeem",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"card_id": "NOPE", "amount_minor": 100, "mode": "online"},
+                    }
+                ]
+            },
+        )
+        lease_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "giftcard_lease_granted",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"card_id": "GC-ERR", "leased_minor": 900},
+                    }
+                ]
+            },
+        )
+        invalid_resp = client.post(
+            "/events/batch",
+            json={
+                "events": [
+                    {
+                        "event_id": str(uuid4()),
+                        "event_type": "sale",
+                        "store_id": "S-ERR",
+                        "terminal_id": "T-1",
+                        "occurred_at": ts,
+                        "payload": {"amount_minor": -5},
+                    }
+                ]
+            },
+        )
+
+        # Assert
+        assert conflict_resp.status_code == 409
+        assert conflict_resp.json()["error_code"] == "EVENT_PAYLOAD_CONFLICT"
+        assert conflict_resp.json()["batch_rolled_back"] is True
+        assert totals_after_conflict[0]["net_total_minor"] == 1000
+
+        assert funds_resp.status_code == 409
+        assert funds_resp.json()["error_code"] == "INSUFFICIENT_FUNDS"
+        assert funds_resp.json()["batch_rolled_back"] is True
+
+        assert missing_resp.status_code == 404
+        assert missing_resp.json()["error_code"] == "ENTITY_NOT_FOUND"
+        assert missing_resp.json()["batch_rolled_back"] is True
+
+        assert lease_resp.status_code == 409
+        assert lease_resp.json()["error_code"] == "LEASE_LIMIT_EXCEEDED"
+        assert lease_resp.json()["batch_rolled_back"] is True
+
+        assert invalid_resp.status_code == 422
+        assert invalid_resp.json()["error_code"] == "INVALID_EVENT"
+        assert invalid_resp.json()["batch_rolled_back"] is True
+
+
+def test_admin_auth_enforced_and_scheduler_state_persisted() -> None:
+    # Arrange
+    token = f"tok-{uuid4()}"
+    with _client(admin_token=token) as client:
+        # Act & Assert: missing (401), wrong (403), valid X-Admin-Token & Bearer (200)
+        for path in ("/admin/scheduler-state", "/reconciliation/quarantine"):
+            assert client.get(path).status_code == 401
+            assert client.get(path, headers={"X-Admin-Token": "wrong"}).status_code == 403
+            assert client.get(path, headers={"X-Admin-Token": token}).status_code == 200
+            assert client.get(path, headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+        assert client.post("/admin/snapshot").status_code == 401
+        assert (
+            client.post(
+                "/admin/rebuild",
+                json={"use_snapshots": True},
+                headers={"Authorization": "Bearer wrong"},
+            ).status_code
+            == 403
+        )
+        assert client.get("/health").status_code == 200
+        assert client.get("/totals").status_code == 200
+
+        # Act: persist scheduler checkpoint and inspect snapshot/rebuild projection hashes
+        put_resp = client.put(
+            "/admin/scheduler-state",
+            json={"job_name": "daily_close", "last_closed_day": "2026-12-07"},
+            headers={"X-Admin-Token": token},
+        )
+        get_resp = client.get(
+            "/admin/scheduler-state",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        snap_resp = client.post("/admin/snapshot", headers={"X-Admin-Token": token})
+        reb_resp = client.post(
+            "/admin/rebuild",
+            json={"use_snapshots": True},
+            headers={"X-Admin-Token": token},
+        )
+
+        # Assert
+        assert put_resp.status_code == 200
+        assert get_resp.json()["last_closed_day"] == "2026-12-07"
+        assert snap_resp.json()["aggregate_sha256"]
+        assert "quarantine_sha256" in snap_resp.json()["projection_hashes"]
+        assert reb_resp.json()["aggregate_sha256"] == snap_resp.json()["aggregate_sha256"]
+
+
+def test_pagination_preserves_full_totals_sha256_and_quarantine_filters() -> None:
+    # Arrange
+    with _client() as client:
+        ts = datetime(2026, 12, 8, 12, 0, tzinfo=UTC).isoformat()
+        client.post("/gift-cards", json={"card_id": "GC-PG", "balance_minor": 100})
+        events = []
+        for idx in range(5):
+            sid = f"S-PG-{idx}"
+            sale_id = str(uuid4())
+            events.append(
+                {
+                    "event_id": sale_id,
+                    "event_type": "sale",
+                    "store_id": sid,
+                    "terminal_id": "T-1",
+                    "occurred_at": ts,
+                    "payload": {"sale_id": sale_id, "amount_minor": 1000 + idx},
+                }
+            )
+            events.append(
+                {
+                    "event_id": str(uuid4()),
+                    "event_type": "giftcard_redeem",
+                    "store_id": sid,
+                    "terminal_id": "T-1",
+                    "occurred_at": ts,
+                    "payload": {
+                        "card_id": "GC-PG" if idx < 3 else "MISSING-CARD",
+                        "amount_minor": 1000,
+                        "mode": "offline",
+                    },
+                }
+            )
+        client.post("/events/batch", json={"events": events})
+
+        # Act
+        full = client.get("/totals").json()
+        page_1 = client.get("/totals?limit=2&offset=0").json()
+        page_2 = client.get("/totals?limit=2&offset=2").json()
+        q_filtered = client.get(
+            "/reconciliation/quarantine?reason_code=GC_UNKNOWN_CARD&resolved=false&limit=1&offset=1"
+        ).json()
+
+        # Assert
+        assert len(full["totals"]) == 5
+        assert len(page_1["totals"]) == 2
+        assert len(page_2["totals"]) == 2
+        assert page_1["totals_sha256"] == full["totals_sha256"]
+        assert page_2["totals_sha256"] == full["totals_sha256"]
+        assert len(q_filtered) == 1
+        assert q_filtered[0]["reason_code"] == "GC_UNKNOWN_CARD"
+
+
+def test_online_gift_card_redeem_idempotent_replay_and_conflict() -> None:
+    # Arrange
+    with _client() as client:
+        client.post("/gift-cards", json={"card_id": "GC-IDEM", "balance_minor": 3000})
+        ev_id = str(uuid4())
+        body = {
+            "event_id": ev_id,
+            "store_id": "S-1",
+            "terminal_id": "T-1",
+            "amount_minor": 1000,
+        }
+
+        # Act
+        r1 = client.post("/gift-cards/GC-IDEM/redeem", json=body)
+        r2 = client.post("/gift-cards/GC-IDEM/redeem", json=body)
+        r_conflict = client.post(
+            "/gift-cards/GC-IDEM/redeem",
+            json={**body, "amount_minor": 1500},
+        )
+
+        # Assert
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert r2.json()["balance_minor"] == 2000
+        assert r_conflict.status_code == 409
+        assert date.fromisoformat("2026-12-08")
+
+
+def test_sentinel_marker_day_batches_exact_atomic_expectations() -> None:
+    # Arrange
+    workload = generate_100k_workload(target_events=2000)
+    expected_by_day = compute_sentinel_expectations(workload.sentinel_batches)
+
+    # Assert: 60 distinct marker days with unique (gross, returns, net) tuples
+    assert len(workload.sentinel_batches) == 60
+    assert len(expected_by_day) == 60
+    assert len(set(expected_by_day.values())) == 60
+
+    with _client() as client:
+        # Act: ingest first 3 sentinel batches and verify exact marker-day totals
+        for batch in workload.sentinel_batches[:3]:
+            resp = client.post("/events/batch", json={"events": batch})
+            assert resp.status_code == 200
+            assert resp.json()["accepted"] == 10
+
+        totals = client.get(f"/stores/{SENTINEL_STORE}/totals?limit=500").json()["totals"]
+        assert len(totals) == 3
+        for row in totals:
+            observed = (
+                row["gross_sales_minor"],
+                row["returns_minor"],
+                row["net_total_minor"],
+            )
+            assert observed == expected_by_day[row["business_day"]]
+            assert workload.oracle_net_totals[(SENTINEL_STORE, row["business_day"])] == observed[2]
