@@ -232,7 +232,7 @@ def apply_void(state: LedgerState, event: LedgerEvent) -> None:
             state,
             _DeltaPosting(
                 store_id=sale.store_id,
-                target_day=event.business_day,
+                target_day=sale.business_day,
                 source_event_id=event.event_id,
                 kind="void",
                 amount_minor=unreturned,

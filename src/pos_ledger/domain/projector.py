@@ -27,15 +27,14 @@ def apply_event(
     dedup: bool = True,
 ) -> bool:
     """Apply a single LedgerEvent deterministically to state; returns True if applied."""
-    if dedup:
-        if event.event_id in state.seen_event_ids:
-            return False
-        state.seen_event_ids.add(event.event_id)
-
-    if event.ingest_seq > state.max_ingest_seq:
-        state.max_ingest_seq = event.ingest_seq
+    if dedup and event.event_id in state.seen_event_ids:
+        return False
 
     _dispatch_event(state, event, config)
+    if dedup:
+        state.seen_event_ids.add(event.event_id)
+    if event.ingest_seq > state.max_ingest_seq:
+        state.max_ingest_seq = event.ingest_seq
     return True
 
 
