@@ -12,10 +12,11 @@ This directory is intentionally kept **separate from application code** (`src/po
    - Uploads interleaved main and sentinel batches concurrently while polling `GET /stores/S-SENTINEL/totals?limit=500` at `50+ req/s` and asserting every observed `marker_day` equals either `(0, 0, 0)` (pre-batch) or the exact complete `(expected_gross, expected_returns, expected_net)` tuple (zero partially applied batches).
    - Exercises the `20 × $20` online gift-card race on a `$30` card (`1` success, `19` `409 Conflict` declines, final balance `1000`).
 4. **`invariant_checker.py`** — Independent oracle & paginated audit suite:
-   - Paginates `/totals`, `/stores/{id}/adjustments`, `/gift-cards/overspends`, and `/reconciliation/quarantine` (`offset += limit` while `len(page) == limit`) so 300+ stores across multiple days are never truncated.
-   - Forwards `ADMIN_API_TOKEN` via `X-Admin-Token` header on `/admin/*` and `/reconciliation/*` when configured.
+   - Uses keyset `cursor` pagination on `/totals` (and `GET /totals/checksum` for global hash verification), plus `offset` pagination on `/stores/{id}/adjustments`, `/gift-cards/overspends`, and `/reconciliation/quarantine` so 300+ stores across multiple days are never truncated.
+   - Forwards `ADMIN_API_TOKEN` via `X-Admin-Token` header on `/admin/*`, `/reconciliation/*`, `POST /days/close`, `POST /gift-cards`, `POST /gift-cards/{id}/leases`, and `GET /gift-cards/overspends` when configured.
    - Verifies zero oracle net-total mismatches, zero closed-day mutations, zero missing `day_adjustments`, zero unflagged gift-card overspends within `max_offline_overspend_minor` (`H_c`), loyalty PN-counter convergence across 3 shuffled arrival orders, and exact parity of `totals_sha256` and `aggregate_sha256` across live state, snapshot-accelerated rebuild, and full rebuild.
 5. **`run_all.py`** & **`benchmark_10m.py`** — Live CLI entrypoints supporting `--output-json` to write reproducible evidence artifacts into `harness/results/`:
+   - `benchmark_10m.py` seeds `10,000,000` events (`9.94M` bulk `loyalty_earn` + `10k` pre-snapshot mixed + `50k` tail mixed spanning all 11 read-model tables), builds a complete 7-projection v2 snapshot at `seq = 9,950,000` with zero omitted rows, runs `rebuild_read_models_pg(..., use_snapshots=True)`, and asserts exact parity against an independent full-state oracle across `totals_sha256`, `aggregate_sha256`, all 7 individual projection hashes, and all 11 table row counts.
 
 ```powershell
 # With docker compose up --build -d (and optional $env:ADMIN_API_TOKEN set):

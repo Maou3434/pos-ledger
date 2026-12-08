@@ -45,7 +45,7 @@ uv run pytest
 
 ### 2. Start the Full Stack (`docker compose up`)
 
-Configure optional runtime variables in `.env` (see `.env.example`, including `STORE_TIMEZONE`, `ADMIN_API_TOKEN`, and `NGINX_PORT`), then launch:
+Configure optional runtime variables in `.env` (see `.env.example`, including `STORE_TIMEZONE`, `APP_ENV`, `ADMIN_API_TOKEN`, and `NGINX_PORT`; `APP_ENV=production` fails closed unless `ADMIN_API_TOKEN` is non-empty), then launch:
 
 ```powershell
 # Default port 8080 (set NGINX_PORT=18080 if 8080 is busy locally)
@@ -87,19 +87,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_submission
 | :--- | :--- |
 | `GET /health` | Replica ID (`api-1` / `api-2`) and PostgreSQL connectivity check |
 | `POST /events/batch` | Atomic idempotent batch ingest (`sale`, `return`, `void`, `giftcard_*`, `loyalty_*`, `day_closed`); returns `accepted`, `duplicates`, `quarantined`, `deferred_quarantined`, `max_ingest_seq`, or `BatchRollbackErrorOut` (`409`/`404`/`422`) |
-| `POST /days/close` | Idempotent `02:00` day close (`day_closed` event with deterministic timestamp in `STORE_TIMEZONE`) |
-| `GET /totals`, `GET /stores/{id}/totals` | Paginated (`limit`, `offset`) store-day totals + full unpaginated canonical `totals_sha256` |
+| `POST /days/close` | Idempotent `02:00` day close (`day_closed` event with deterministic timestamp in `STORE_TIMEZONE`; admin-guarded when `ADMIN_API_TOKEN` is set or `APP_ENV=production`) |
+| `GET /totals`, `GET /stores/{id}/totals` | SQL-filtered & paginated (`limit`, `offset`, or keyset `cursor`) store-day totals returning `next_cursor` (optional `include_checksum=true` for `totals_sha256`) |
+| `GET /totals/checksum` | Dedicated canonical `SHA-256` checksum across all `store_daily_totals` rows |
 | `GET /stores/{id}/adjustments` | Paginated (`limit`, `offset`) post-close adjustments linked to `original_business_day` |
 | `GET /stores/{id}/parked-returns` | Paginated (`limit`, `offset`) unresolved orphan returns awaiting parent `sale` |
-| `POST /gift-cards`, `GET /gift-cards/{id}` | Issue/top-up gift cards and inspect balance/leases/overspend flags |
-| `POST /gift-cards/{id}/leases` | Grant or top up store-level offline escrow lease (preserving `lease_id`/`lease_epoch`) |
+| `POST /gift-cards`, `GET /gift-cards/{id}` | Issue/top-up gift cards (admin-guarded) and inspect balance/leases/overspend flags |
+| `POST /gift-cards/{id}/leases` | Grant or top up store-level offline escrow lease (preserving `lease_id`/`lease_epoch`; admin-guarded) |
 | `GET /gift-cards/{id}/offline-policy?store_id=...` | Resolve store offline allowance (`lease_id`, `auth_epoch`, lease vs. cumulative fallback cap) |
 | `POST /gift-cards/{id}/redeem` | Strictly exact online redemption (`SELECT ... FOR UPDATE`, `409` on insufficient funds, idempotent on retry) |
-| `GET /gift-cards/overspends` | Paginated (`limit`, `offset`) audit list of detected offline gift-card overspends |
+| `GET /gift-cards/overspends` | Paginated (`limit`, `offset`) audit list of detected offline gift-card overspends (admin-guarded) |
 | `GET /loyalty/{account_id}` | Convergent PN-counter balance, `burn_frozen`, `fraud_flagged`, and negative-event audit log |
-| `GET /reconciliation/quarantine` | Paginated (`limit`, `offset`) non-mutating quarantined reconciliation events (`store_id`, `reason_code`, `resolved` filters; admin-guarded when `ADMIN_API_TOKEN` is set) |
-| `POST /admin/snapshot`, `POST /admin/rebuild` | Persist v2 snapshot and drop/rebuild all 11 read models (`use_snapshots: true \| false`), returning 7-projection & `aggregate_sha256` checksums (admin-guarded when `ADMIN_API_TOKEN` is set) |
-| `GET /admin/scheduler-state`, `PUT /admin/scheduler-state` | Read/update durable `scheduler_checkpoints` state (admin-guarded when `ADMIN_API_TOKEN` is set) |
+| `GET /reconciliation/quarantine` | Paginated (`limit`, `offset`) non-mutating quarantined reconciliation events (`store_id`, `reason_code`, `resolved` filters; admin-guarded) |
+| `POST /admin/snapshot`, `POST /admin/rebuild` | Persist v2 snapshot and drop/rebuild all 11 read models (`use_snapshots: true \| false`), returning 7-projection & `aggregate_sha256` checksums (admin-guarded) |
+| `GET /admin/scheduler-state`, `PUT /admin/scheduler-state` | Read/update durable `scheduler_checkpoints` state (admin-guarded) |
 
 ---
 
@@ -111,12 +112,12 @@ All results below were **directly observed** on the current remediated codebase 
   - `uv run ruff format --check .` — **Passed** (`68 files already formatted`)
   - `uv run ruff check .` — **Passed** (`All checks passed!`)
   - `uv run mypy src tests harness` — **Passed** (`Success: no issues found in 51 source files`)
-  - `uv run lizard -C 10 -L 60 -a 5 src/` — **Passed** (`32` files analyzed, `5,075` NLOC, `216` functions, `0` warnings; `CCN <= 10`, `<= 60` lines, `<= 5` parameters)
+  - `uv run lizard -C 10 -L 60 -a 5 src/` — **Passed** (`32` files analyzed, `5,266` NLOC, `229` functions, `0` warnings; `CCN <= 10`, `<= 60` lines, `<= 5` parameters)
   - `uv run pip-audit` — **Passed** (`No known vulnerabilities found`)
   - `docker compose config -q` — **Passed** (`exit 0`)
 - **Local Automated Test Suite (`uv run pytest`):**
-  - **66 passed, 4 skipped**, **`95.65%` line coverage** on `src/pos_ledger` (exceeding the `80%` threshold).
-  - Executed suites: `tests/unit/` (gift cards, totals/return/void state machine, loyalty PN-counter & online mode, v2 snapshots & 7-projection hashing, API routes/auth/pagination, PostgreSQL adapter boundary, scheduler/timezone helpers, and **differential PG-vs-memory parity across all 11 read models**) + `tests/chaos/test_chaos_local.py` (9 local black-box fault-injection scenarios covering payload conflicts, online retries, offline cap/bound enforcement, loyalty permutations, over-returns/voids, day-close races, mid-tx connection kill rollback, retry after dropped commit response, and concurrent rebuild-during-ingest).
+  - **70 passed, 4 skipped**, **`96.49%` line coverage** on `src/pos_ledger` (exceeding the `80%` threshold).
+  - Executed suites: `tests/unit/` (mandatory offline auth evidence & gift cards, totals/return/void state machine, loyalty PN-counter & online mode, v2 snapshots & 7-projection hashing, API routes/fail-closed production auth/SQL cursor pagination, PostgreSQL adapter boundary, scheduler/timezone helpers, **differential PG-vs-memory parity across all 11 read models**, and **complete 7-projection snapshot-vs-full-replay parity proof for `harness/benchmark_10m.py`**) + `tests/chaos/test_chaos_local.py` (9 local black-box fault-injection scenarios).
 - **Live PostgreSQL 16 / Docker Compose Suites (`4` tests skipped locally without Docker):**
   - `tests/integration/test_postgres_concurrency.py` (`1` test), `tests/e2e/test_worked_examples_e2e.py` (`1` test), `tests/chaos/test_chaos_live.py` (`2` tests including `docker kill -s KILL pos-ledger-api-1`), plus `harness.run_all` and `harness.benchmark_10m` require `POS_LEDGER_RUN_LIVE_TESTS=1` and a running Docker / PostgreSQL 16 stack and have not been run against the post-remediation code in this offline-Docker environment. See [harness/README.md](./harness/README.md) for exact live invocation and `--output-json` evidence generation under `harness/results/`.
 
@@ -145,8 +146,9 @@ All results below were **directly observed** on the current remediated codebase 
 ## Known Limits
 
 1. **Single-Primary PostgreSQL Writer**: All batch writes serialize through one PostgreSQL 16 primary; multi-region active-active database replication is out of scope.
-2. **Offline Gift-Card Cloning Across `> K_max` Unleased Stores**: Locally offline terminals cannot see concurrent clones until reconnect; central ingestion enforces `overspend_minor <= H_c` via `GC_EXCEEDS_HARD_OVERSPEND_BOUND` quarantine on upload, while keeping `C_fallback` small and issuing home-store leases limits local uncollected exposure.
+2. **Offline Gift-Card Cloning Across `> K_max` Unleased Stores & Non-Cryptographic Auth Evidence**: Locally offline terminals cannot see concurrent clones until reconnect, and mandatory `lease_id`/`auth_epoch` identifiers prove policy alignment/freshness rather than cryptographic terminal identity (which requires mTLS/HMAC signing); central ingestion enforces `overspend_minor <= H_c` via `GC_EXCEEDS_HARD_OVERSPEND_BOUND` quarantine on upload, while keeping `C_fallback` small and issuing home-store leases limits local uncollected exposure.
 3. **32-Bit Advisory Lock Key Space**: `pg_ingest.py` orders advisory locks in a `MATERIALIZED` CTE by `(ns, hashtext(k), k)` so 32-bit `hashtext` collisions remain deadlock-free (benign mutual exclusion); scaling to millions of concurrent entity keys would motivate migrating to 64-bit `hashtextextended`.
+4. **Monolithic Snapshot Cardinality (`sales_index`)**: `projection_snapshots` stores one zlib-compressed JSON document for all 11 tables; workloads dominated by tens of millions of unarchived `sales_index` rows would motivate partitioned or incremental table checkpoints.
 
 ## What We Would Do Next With Another Week
 
