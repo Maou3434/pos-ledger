@@ -1,0 +1,216 @@
+"""Strict Pydantic v2 schemas for pos-ledger HTTP endpoints."""
+
+from datetime import date, datetime
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
+
+from pos_ledger.domain.models import EventType
+
+
+def _reject_floats(value: Any) -> None:
+    """Recursively reject float values to enforce integer minor-unit money."""
+    if isinstance(value, float):
+        raise ValueError("Monetary and point values must be integers, not float")
+    if isinstance(value, dict):
+        for item in value.values():
+            _reject_floats(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_floats(item)
+
+
+class EventIn(BaseModel):
+    """Single POS event submitted inside a terminal batch upload."""
+
+    event_id: UUID
+    event_type: EventType
+    store_id: str = Field(min_length=1, max_length=64)
+    terminal_id: str = Field(min_length=1, max_length=64)
+    occurred_at: datetime
+    business_day: date | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("payload")
+    @classmethod
+    def validate_no_floats(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Reject floating-point numbers anywhere in event payloads."""
+        _reject_floats(value)
+        return value
+
+
+class EventBatchIn(BaseModel):
+    """Batch upload payload from a store/terminal."""
+
+    events: list[EventIn] = Field(max_length=5000)
+
+
+class BatchIngestOut(BaseModel):
+    """Batch upload acknowledgement."""
+
+    accepted: int
+    duplicates: int
+    max_ingest_seq: int
+
+
+class DayCloseIn(BaseModel):
+    """Idempotent day-close request."""
+
+    store_id: str = Field(min_length=1, max_length=64)
+    business_day: date
+
+
+class DayCloseOut(BaseModel):
+    """Day-close acknowledgement."""
+
+    store_id: str
+    business_day: date
+    newly_closed: bool
+
+
+class StoreDayTotalOut(BaseModel):
+    """Store-day financial read model response."""
+
+    store_id: str
+    business_day: date
+    gross_sales_minor: int
+    returns_minor: int
+    voids_minor: int
+    adjustments_minor: int
+    net_total_minor: int
+    is_closed: bool
+    closed_at_seq: int | None = None
+
+
+class TotalsListOut(BaseModel):
+    """Store-day totals collection with canonical SHA-256 checksum."""
+
+    totals: list[StoreDayTotalOut]
+    totals_sha256: str
+
+
+class DayAdjustmentOut(BaseModel):
+    """Post-close adjustment entry linked to original_business_day."""
+
+    store_id: str
+    effective_business_day: date
+    original_business_day: date
+    source_event_id: UUID
+    delta_minor: int
+
+
+class ParkedReturnOut(BaseModel):
+    """Parked orphan return awaiting parent sale."""
+
+    return_id: UUID
+    sale_id: UUID
+    store_id: str
+    business_day: date
+    amount_minor: int
+    resolved: bool
+
+
+class GiftCardCreateIn(BaseModel):
+    """Issue or top up a gift card in minor units."""
+
+    card_id: str = Field(min_length=1, max_length=64)
+    balance_minor: StrictInt = Field(ge=0)
+    max_offline_overspend_minor: StrictInt | None = Field(default=None, ge=0)
+    per_store_offline_cap_minor: StrictInt | None = Field(default=None, ge=0)
+
+
+class GiftCardLeaseIn(BaseModel):
+    """Grant a store-level offline escrow lease."""
+
+    store_id: str = Field(min_length=1, max_length=64)
+    leased_minor: StrictInt = Field(gt=0)
+
+
+class GiftCardOnlineRedeemIn(BaseModel):
+    """Exact online gift-card redemption request."""
+
+    event_id: UUID
+    store_id: str = Field(min_length=1, max_length=64)
+    terminal_id: str = Field(min_length=1, max_length=64)
+    amount_minor: StrictInt = Field(gt=0)
+
+
+class GiftCardOut(BaseModel):
+    """Gift card state response."""
+
+    card_id: str
+    balance_minor: int
+    leased_total_minor: int
+    max_offline_overspend_minor: int
+    per_store_offline_cap_minor: int
+    flagged_overspend: bool
+    overspend_minor: int
+
+
+class OfflinePolicyOut(BaseModel):
+    """Resolved offline allowance for a (card_id, store_id) pair."""
+
+    card_id: str
+    store_id: str
+    allowance_minor: int
+    leased_remaining_minor: int
+    fallback_cap_minor: int
+    max_offline_overspend_minor: int
+
+
+class GiftCardOverspendOut(BaseModel):
+    """Audit record for an offline gift-card overspend."""
+
+    card_id: str
+    store_id: str
+    event_id: UUID
+    overspend_minor: int
+    detected_at: datetime
+
+
+class LoyaltyNegativeEventOut(BaseModel):
+    """Audit record for a negative-balance loyalty burn."""
+
+    account_id: str
+    store_id: str
+    event_id: UUID
+    resulting_balance: int
+    fraud_flagged: bool
+    occurred_at: datetime
+
+
+class LoyaltyAccountOut(BaseModel):
+    """Convergent loyalty PN-counter state and negative-balance audit history."""
+
+    account_id: str
+    earned_total: int
+    burned_total: int
+    balance: int
+    burn_frozen: bool
+    fraud_flagged: bool
+    negative_events: list[LoyaltyNegativeEventOut]
+
+
+class SnapshotOut(BaseModel):
+    """Projection snapshot creation response."""
+
+    snapshot_seq: int
+    totals_sha256: str
+    blob_bytes: int
+
+
+class RebuildIn(BaseModel):
+    """Read-model rebuild trigger options."""
+
+    use_snapshots: StrictBool = True
+
+
+class RebuildOut(BaseModel):
+    """Read-model rebuild summary."""
+
+    events_replayed: int
+    snapshot_used_seq: int
+    target_seq: int
+    elapsed_ms: float
+    totals_sha256: str
