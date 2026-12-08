@@ -142,9 +142,8 @@ async def _verify_offline_gift_cards(client: httpx.AsyncClient) -> tuple[int, in
         card_resp.raise_for_status()
         card = card_resp.json()
         over_val = int(card["overspend_minor"])
-        assert (
-            over_val <= sc.max_offline_overspend_minor
-        ), f"{sc.card_id} exceeded hard bound: {over_val} > {sc.max_offline_overspend_minor}"
+        limit = sc.max_offline_overspend_minor
+        assert over_val <= limit, f"{sc.card_id} exceeded hard bound: {over_val} > {limit}"
         assert over_val == sc.expected_overspend_minor
         max_over = max(max_over, over_val)
         if over_val > 0 and (not card["flagged_overspend"] or sc.card_id not in logged_cards):
@@ -202,7 +201,7 @@ async def _verify_loyalty_convergence(client: httpx.AsyncClient) -> tuple[int, b
 async def run_full_invariant_suite(base_url: str, target_events: int = 100_000) -> HarnessSummary:
     """Execute the full live harness verification suite and assert every DoD invariant."""
     workload = generate_100k_workload(target_events=target_events)
-    async with httpx.AsyncClient(base_url=base_url) as client:
+    async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
         load_metrics = await run_concurrent_ingest_and_reads(
             client, workload.batches, workload.sentinel_batches, target_read_rps=50
         )

@@ -22,7 +22,7 @@ def _base_url() -> str:
 
 
 async def test_both_replicas_serve_health_and_all_worked_examples_pass() -> None:
-    async with httpx.AsyncClient(base_url=_base_url(), timeout=15.0) as client:
+    async with httpx.AsyncClient(base_url=_base_url(), timeout=15.0, trust_env=False) as client:
         # 0. Verify both api-1 and api-2 respond via Nginx round-robin
         seen_replicas: set[str] = set()
         for _ in range(12):

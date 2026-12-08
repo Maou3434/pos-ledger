@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 from datetime import UTC, date, datetime
 from uuid import uuid4
 
@@ -22,7 +23,16 @@ pytestmark = [
 ]
 
 
-async def test_postgres_concurrent_ingest_online_gc_and_rebuild() -> None:
+def test_postgres_concurrent_ingest_online_gc_and_rebuild() -> None:
+    """Run live Postgres concurrency checks using SelectorEventLoop on Windows."""
+    if sys.platform == "win32":
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(_run_postgres_concurrency_suite())
+    else:
+        asyncio.run(_run_postgres_concurrency_suite())
+
+
+async def _run_postgres_concurrency_suite() -> None:
     # Arrange
     db_url = os.getenv(
         "DATABASE_URL",

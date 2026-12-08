@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import sys
 import time
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse, urlunparse
@@ -146,7 +147,11 @@ def main() -> None:
         default="postgresql://pos_ledger:pos_ledger_dev@127.0.0.1:5432/postgres",
     )
     args = parser.parse_args()
-    asyncio.run(run_10m_benchmark(args.database_url))
+    if sys.platform == "win32":
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(run_10m_benchmark(args.database_url))
+    else:
+        asyncio.run(run_10m_benchmark(args.database_url))
 
 
 if __name__ == "__main__":

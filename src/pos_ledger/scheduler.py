@@ -54,7 +54,7 @@ async def run_scheduler_tick(
 async def scheduler_loop(settings: Settings) -> None:
     """Background loop executing periodic day-close and snapshot checks."""
     closed_days: set[date] = set()
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         while True:
             try:
                 await run_scheduler_tick(client, settings, datetime.now(UTC), closed_days)
