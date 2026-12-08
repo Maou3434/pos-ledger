@@ -1,10 +1,13 @@
 """Unit tests for PostgreSQL helper functions and 02:00 scheduler tick."""
 
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
+from harness.benchmark_10m import seed_synthetic_events
 
 from pos_ledger.config import Settings
 from pos_ledger.db.pool import load_schema_sql
@@ -179,3 +182,29 @@ async def test_scheduler_tick_paginates_persists_checkpoint_and_sends_admin_toke
         ("PUT", "/admin/scheduler-state", token),
         ("GET", "/admin/scheduler-state", token),
     ]
+
+
+async def test_benchmark_10m_seed_populates_non_null_payload_hash() -> None:
+    # Arrange
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class FakeConn:
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield self
+
+        async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+            executed.append((sql, params))
+
+    conn: Any = FakeConn()
+
+    # Act
+    elapsed = await seed_synthetic_events(conn, total_events=100)
+
+    # Assert
+    assert elapsed >= 0.0
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert "payload_hash" in sql
+    assert "sha256(" in sql
+    assert params[-1] == 100

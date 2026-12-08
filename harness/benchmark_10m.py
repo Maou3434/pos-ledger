@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import psycopg
@@ -30,6 +31,40 @@ def _replace_db_name(admin_url: str, db_name: str) -> str:
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
 
+async def seed_synthetic_events(
+    conn: psycopg.AsyncConnection[Any],
+    total_events: int = TOTAL_EVENTS,
+) -> float:
+    """Bulk-insert synthetic sale events into events and return elapsed seconds."""
+    t_seed_start = time.perf_counter()
+    async with conn.transaction():
+        await conn.execute(
+            """
+            INSERT INTO events (
+                event_id, event_type, store_id, terminal_id,
+                occurred_at, business_day, payload, payload_hash
+            )
+            SELECT
+                md5(g::text)::uuid,
+                'sale',
+                'S-' || lpad((((g - 1) %% 300) + 1)::text, 3, '0'),
+                'T-' || lpad((((g - 1) %% 2400) + 1)::text, 4, '0'),
+                %s,
+                %s,
+                jsonb_build_object('sale_id', md5(g::text)::uuid::text, 'amount_minor', %s),
+                encode(sha256(convert_to(g::text, 'UTF8')), 'hex')
+            FROM generate_series(1, %s) AS g
+            """,
+            (
+                datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+                date(2026, 12, 7),
+                AMOUNT_PER_EVENT,
+                total_events,
+            ),
+        )
+    return time.perf_counter() - t_seed_start
+
+
 async def run_10m_benchmark(
     admin_database_url: str,
     output_json: Path | None = None,
@@ -46,32 +81,7 @@ async def run_10m_benchmark(
             async with conn.transaction():
                 await conn.execute(load_schema_sql())
 
-            t_seed_start = time.perf_counter()
-            async with conn.transaction():
-                await conn.execute(
-                    """
-                    INSERT INTO events (
-                        event_id, event_type, store_id, terminal_id,
-                        occurred_at, business_day, payload
-                    )
-                    SELECT
-                        md5(g::text)::uuid,
-                        'sale',
-                        'S-' || lpad((((g - 1) %% 300) + 1)::text, 3, '0'),
-                        'T-' || lpad((((g - 1) %% 2400) + 1)::text, 4, '0'),
-                        %s,
-                        %s,
-                        jsonb_build_object('sale_id', md5(g::text)::uuid::text, 'amount_minor', %s)
-                    FROM generate_series(1, %s) AS g
-                    """,
-                    (
-                        datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
-                        date(2026, 12, 7),
-                        AMOUNT_PER_EVENT,
-                        TOTAL_EVENTS,
-                    ),
-                )
-            seed_s = time.perf_counter() - t_seed_start
+            seed_s = await seed_synthetic_events(conn, total_events=TOTAL_EVENTS)
 
             # Build exact snapshot at seq = 9,950,000
             bday = date(2026, 12, 7)
