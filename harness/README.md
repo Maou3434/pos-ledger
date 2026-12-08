@@ -1,19 +1,26 @@
 # Verification Harness (`harness/`)
 
-This directory is intentionally kept **separate from application code** (`src/pos_ledger/`). It will hold standalone synthetic data generators, offline store/terminal simulators, concurrent load drivers, and invariant checkers used to verify `pos-ledger` against the P2 Definition of Done.
+This directory is intentionally kept **separate from application code** (`src/pos_ledger/`). It contains standalone synthetic data generators, offline store/terminal simulators, concurrent load drivers, invariant checkers, and a 10M-event snapshot rebuild benchmark used to verify `pos-ledger` against the P2 Definition of Done and Level-3 criteria against a live PostgreSQL 16 + Docker Compose stack.
 
-## Planned Modules (Next Phase)
+## Modules
 
-1. **`generator.py`** — Deterministic synthetic workload generator:
+1. **`generator.py`** — Deterministic synthetic workload generator & independent reference oracle:
    - **100k-event soak pack**: `12%` duplicate events, shuffled arrival across a 48-hour window, `3%` orphan returns (arriving before their referenced sale), pre-arrival voids, and `20` simulated store outages (up to 6 hours).
-   - **10M-event snapshot benchmark pack**: Generates a 10M-event history to validate snapshot-accelerated rebuild latency and exact canonical `SHA-256` parity.
-2. **`mock_terminals.py`** — Simulates 300 stores / 2,400 terminals buffering events offline, enforcing hybrid gift-card lease vs. fallback caps locally, and re-uploading batches on reconnect.
+   - **Marker-day `S-SENTINEL` atomicity batches**: Generates `60` distinct sentinel batches (`marker_day = 2026-01-01 + b_idx days`), each containing `10` events (`9` sales + `1` partial return with batch-unique prime offsets) and exact `(gross_sales_minor, returns_minor, net_total_minor)` expectations per marker day.
+2. **`mock_terminals.py`** — Simulates `40` gift cards across `2–5` offline stores with persistent per-`(card_id, store_id, lease_id | fallback_epoch)` spend counters enforcing hybrid escrow leases vs. bounded cumulative fallback caps locally before upload.
 3. **`load_runner.py`** — Concurrent ingest + read stress driver:
-   - Fires batch uploads across both `api-1` and `api-2` (via Nginx `:8080` and directly) while querying store-day totals at `50 req/s` to verify atomic batch isolation (no partially applied batches).
-   - Exercises online gift-card races and `40` concurrent gift-card redemptions across `2–5` offline stores.
-4. **`invariant_checker.py`** — Independent oracle & audit suite:
-   - Verifies every `(store_id, business_day)` net total matches the reference checksum in integer minor units.
-   - Confirms closed days never mutate after `day_closed` (late events appear strictly as `day_adjustments` on the next open day).
-   - Verifies zero online gift-card overspend, offline overspend bounded by configured `max_offline_overspend_minor` (`H_c`), and 100% overspend flagging/logging.
-   - Verifies loyalty PN-counter convergence regardless of arrival order and burn-freeze enforcement when `balance < 0`.
-   - Drops read models, triggers rebuild (full and snapshot-accelerated), and asserts identical `SHA-256` over `store_daily_totals`.
+   - Uploads interleaved main and sentinel batches concurrently while polling `GET /stores/S-SENTINEL/totals?limit=500` at `50+ req/s` and asserting every observed `marker_day` equals either `(0, 0, 0)` (pre-batch) or the exact complete `(expected_gross, expected_returns, expected_net)` tuple (zero partially applied batches).
+   - Exercises the `20 × $20` online gift-card race on a `$30` card (`1` success, `19` `409 Conflict` declines, final balance `1000`).
+4. **`invariant_checker.py`** — Independent oracle & paginated audit suite:
+   - Paginates `/totals`, `/stores/{id}/adjustments`, `/gift-cards/overspends`, and `/reconciliation/quarantine` (`offset += limit` while `len(page) == limit`) so 300+ stores across multiple days are never truncated.
+   - Forwards `ADMIN_API_TOKEN` via `X-Admin-Token` header on `/admin/*` and `/reconciliation/*` when configured.
+   - Verifies zero oracle net-total mismatches, zero closed-day mutations, zero missing `day_adjustments`, zero unflagged gift-card overspends within `max_offline_overspend_minor` (`H_c`), loyalty PN-counter convergence across 3 shuffled arrival orders, and exact parity of `totals_sha256` and `aggregate_sha256` across live state, snapshot-accelerated rebuild, and full rebuild.
+5. **`run_all.py`** & **`benchmark_10m.py`** — Live CLI entrypoints supporting `--output-json` to write reproducible evidence artifacts into `harness/results/`:
+
+```powershell
+# With docker compose up --build -d (and optional $env:ADMIN_API_TOKEN set):
+uv run python -m harness.run_all --base-url http://127.0.0.1:8080 --output-json harness/results/harness_summary.json
+uv run python -m harness.benchmark_10m --database-url postgresql://pos_ledger:pos_ledger_dev@127.0.0.1:5432/postgres --output-json harness/results/benchmark_10m.json
+```
+
+> **Note:** Both `harness.run_all` and `harness.benchmark_10m` require a running Docker/PostgreSQL 16 instance. Local verification without Docker uses `uv run pytest` (which executes unit, differential PG/memory parity, and local chaos/fault-injection suites).
